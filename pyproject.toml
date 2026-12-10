@@ -8,6 +8,7 @@ license = "LicenseRef-Proprietary"
 dependencies = [
     "gymnasium>=1.1",
     "numpy>=2.0",
+    "torch>=2.15.0",
 ]
 
 [project.scripts]
