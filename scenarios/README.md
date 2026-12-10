@@ -80,26 +80,26 @@ Notes, not part of the scenario (`load_scenario` drops them):
 
 | scenario | kind | observation | what it sets up, and the pattern it shows |
 |---|---|---|---|
-| [`boss_monolith`](boss_monolith.json) | test_room | `none` | The Monolith, floor 1's boss, in an open arena; ends when it is beaten. Pattern: boss room; needs obs="none". |
-| [`bug_swarm`](bug_swarm.json) | test_room | v2 | Five Bugs around four rocks. Pattern: one enemy id with a count, a layout id from the game. |
-| [`custom_arena`](custom_arena.json) | test_room | v2 | A hand-drawn room with pits, spikes and rocks, and four spawn points. Pattern: your own layout rows. |
-| [`deep_floor_left`](deep_floor_left.json) | test_room | v2 | Three Bugs on floor 4, entered through the start room's left door. Pattern: depth and door (a seed without a usable left door is skipped for another). |
+| [`boss_monolith`](boss_monolith.json) | test_room | v3 | The Monolith, floor 1's boss, in an open arena; ends when it is beaten. Pattern: boss room (reviewed in v3). |
+| [`bug_swarm`](bug_swarm.json) | test_room | v3 | Five Bugs around four rocks. Pattern: one enemy id with a count, a layout id from the game. |
+| [`custom_arena`](custom_arena.json) | test_room | v3 | A hand-drawn room with pits, spikes and rocks, and four spawn points. Pattern: your own layout rows. |
+| [`deep_floor_left`](deep_floor_left.json) | test_room | v3 | Three Bugs on floor 4, entered through the start room's left door. Pattern: depth and door (a seed without a usable left door is skipped for another). |
 | [`explore_god`](explore_god.json) | full_run | `none` | A run from floor 2 in god mode with ten Force Pushes: explore, open secret rooms, nothing can kill you. Pattern: full run, start depth, god mode; needs obs="none". |
 | [`full_run_floor1`](full_run_floor1.json) | full_run | `none` | A normal run that ends when the player takes floor 1's trapdoor, or after 10 minutes. Pattern: full run with an end condition; needs obs="none". |
-| [`generated_room`](generated_room.json) | test_room | v2 | A Bug and a Memory Leak in whatever room the floor rolled, props included. Pattern: layout "generated". |
-| [`half_heart`](half_heart.json) | test_room | v2 | Two Null Pointers against a player on half a heart: one touch ends it. Pattern: player health (in half hearts). |
-| [`loadout`](loadout.json) | test_room | v2 | Two Memory Leaks against a player with three items, credits and Force Pushes. Pattern: player items (passive and active) and resources. |
-| [`mixed_room`](mixed_room.json) | test_room | v2 | A Memory Leak, two Null Pointers and a Bug between pillars. Pattern: plain ids and counts mixed in one list. |
-| [`ranged_enemies`](ranged_enemies.json) | test_room | `none` | A Flaky Test and Spaghetti Code, which shoot back. Pattern: unreviewed enemies; needs obs="none". |
-| [`single_boss`](single_boss.json) | test_room | v2 | One enemy in an empty room on floor 6. Ends when the room is cleared, on death, or after 60 s of play. |
-| [`single_bug`](single_bug.json) | test_room | v2 | One Bug in an empty room on floor 1. Ends when the room is cleared, on death, or after 60 s of play. |
-| [`survive_chasers`](survive_chasers.json) | test_room | v2 | Three Null Pointers for 30 s; clearing the room does not end the episode. Pattern: endOn [] for a pure survival task with a time limit. |
+| [`generated_room`](generated_room.json) | test_room | v3 | A Bug and a Memory Leak in whatever room the floor rolled, props included. Pattern: layout "generated". |
+| [`half_heart`](half_heart.json) | test_room | v3 | Two Null Pointers against a player on half a heart: one touch ends it. Pattern: player health (in half hearts). |
+| [`loadout`](loadout.json) | test_room | v3 | Two Memory Leaks against a player with three items, credits and Force Pushes. Pattern: player items (passive and active) and resources. |
+| [`mixed_room`](mixed_room.json) | test_room | v3 | A Memory Leak, two Null Pointers and a Bug between pillars. Pattern: plain ids and counts mixed in one list. |
+| [`ranged_enemies`](ranged_enemies.json) | test_room | v3 | A Flaky Test and Spaghetti Code on floor 2, which shoot back. Pattern: ranged enemies (reviewed in v3). |
+| [`single_boss`](single_boss.json) | test_room | `none` | One Dangling Pointer in an empty room on floor 6; needs obs="none". Ends when the room is cleared, on death, or after 60 s of play. |
+| [`single_bug`](single_bug.json) | test_room | v3 | One Bug in an empty room on floor 1. Ends when the room is cleared, on death, or after 60 s of play. |
+| [`survive_chasers`](survive_chasers.json) | test_room | v3 | Three Null Pointers for 30 s; clearing the room does not end the episode. Pattern: endOn [] for a pure survival task with a time limit. |
 
 "observation" `none`: uses content the fair observation has not reviewed yet; run it with `obs="none"`.
 
 ## Valid ids
 
-Read from the pinned game v1.0 (cc5cba4) and observation v2. "v2" says whether the content may appear while the fair observation is on (the default): ✓ = reviewed. Everything else needs `obs="none"` until its view is reviewed (docs/observation-spec.md).
+Read from the pinned game v1.0 (cc5cba4) and observation v3. "v3" says whether the content may appear while the fair observation is on (the default): ✓ = reviewed. Everything else needs `obs="none"` until its view is reviewed (docs/observation-spec.md).
 
 ### Floors (`depth`)
 
@@ -121,19 +121,19 @@ Depths from 12 on repeat the eleven floors, named with a numeral (depth 12: "The
 
 ### Enemies (`enemies`), 50
 
-| id | name | floors | behaviour | HP | tags | v2 |
+| id | name | floors | behaviour | HP | tags | v3 |
 |---|---|---|---|---|---|---|
 | `bug` | Bug | 1–7 | wander | 8 | melee | ✓ |
 | `hallucination` | Hallucination | 1+ | mimic | 6 | fly | – |
 | `memory_leak` | Memory Leak | 1+ | split | 14 | melee | ✓ |
 | `null_pointer` | Null Pointer | 1–9 | fly_chase | 5 | fly, melee | ✓ |
 | `deprecation_warning` | Deprecation Warning | 2+ | orbit | 12 | fly, ranged | – |
-| `flaky_test` | Flaky Test | 2+ | blink | 10 | ranged | – |
+| `flaky_test` | Flaky Test | 2+ | blink | 10 | ranged | ✓ |
 | `graphics_glitch` | Graphics Glitch | 2+ | glitch | 10 | melee | – |
 | `jira_ticket` | Jira Ticket | 2+ | turret | 18 | ranged, turret | – |
 | `merge_conflict` | Merge Conflict | 2+ | charge | 18 | charge | – |
 | `race_condition` | Race Condition | 2+ | zigzag | 6 | melee | – |
-| `spaghetti_code` | Spaghetti Code | 2+ | shooter | 14 | ranged | – |
+| `spaghetti_code` | Spaghetti Code | 2+ | shooter | 14 | ranged | ✓ |
 | `stack_trace` | Stack Trace | 2+ | stack_trace | 14 | ranged, melee | – |
 | `zombie_process` | Zombie Process | 2+ | revive | 14 | melee | – |
 | `cherry_pick` | Cherry-Pick | 3+ | cherry | 7 | melee | – |
@@ -163,7 +163,7 @@ Depths from 12 on repeat the eleven floors, named with a numeral (depth 12: "The
 | `leaklet` | Leaklet | never by itself | chase | 4 |  | ✓ |
 | `loop_segment` | The Infinite Loop | never by itself | worm_segment | 1 |  | – |
 | `megalith_module` | Module | never by itself | megalith_module | 9 |  | – |
-| `microservice` | Microservice | never by itself | chase | 7 |  | – |
+| `microservice` | Microservice | never by itself | chase | 7 |  | ✓ |
 | `nested_loop_part` | The Nested Infinite Loop | never by itself | nested_part | 1 |  | – |
 | `octo_arm` | Octopus Merge | never by itself | octo_arm | 1 |  | – |
 | `overflow_puddle` | Overflow Buffer | never by itself | overflow_puddle | 1 |  | – |
@@ -178,9 +178,9 @@ Depths from 12 on repeat the eleven floors, named with a numeral (depth 12: "The
 
 ### Bosses (`boss`), 14
 
-| id | name | floors | HP | v2 |
+| id | name | floors | HP | v3 |
 |---|---|---|---|---|
-| `monolith` | The Monolith | 1–6 | 360 | – |
+| `monolith` | The Monolith | 1–6 | 360 | ✓ |
 | `stakeholder` | The Stakeholder | 1–6 | 250 | – |
 | `infinite_loop` | The Infinite Loop | 2–7 | 300 | – |
 | `rogue_swarm` | Rogue Agent Swarm | 2–6 | 80 | – |
@@ -199,7 +199,7 @@ A boss room needs a layout tagged `special` (the default `empty` is one).
 
 ### Passive items (`player.items`), 50
 
-| id | name | tagline | found in | v2 |
+| id | name | tagline | found in | v3 |
 |---|---|---|---|---|
 | `benchmark_overfitting` | Benchmark Overfitting | Damage way up vs bosses | treasure, boss | ✓ |
 | `blockchain` | Blockchain | Revolutionary | shop, secret | ✓ |
@@ -254,7 +254,7 @@ A boss room needs a layout tagged `special` (the default `empty` is one).
 
 ### Active items (`player.items`), 5
 
-| id | name | tagline | charge | found in | v2 |
+| id | name | tagline | charge | found in | v3 |
 |---|---|---|---|---|---|
 | `compact` | /compact | Heal 2 hearts | 6 | treasure, shop | ✓ |
 | `ctrl_z` | Ctrl+Z | Undo damage | 3 | treasure, shop, secret | ✓ |
