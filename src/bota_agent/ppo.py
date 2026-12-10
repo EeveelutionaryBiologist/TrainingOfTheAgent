@@ -1,0 +1,606 @@
+"""Recurrent sequence-chunked PPO trainer for Binding of the Agent (`src/bota_agent/ppo.py`).
+
+Key design properties:
+  - Sequence-chunked truncated BPTT (`rollout_steps` split into `seq_len` chunks with stored initial GRU state).
+  - Exact `NEXT_STEP` autoreset handling: dummy reset transitions (`info["reset"] == True`) are masked out of
+    GAE, policy loss, value loss, and entropy, and GRU hidden state is zeroed right before each episode's step 0.
+  - Exact `time_limit` truncation bootstrapping: `V(s', h')` is bootstrapped on `time_limit` truncations while
+    keeping `done=True` so GAE never leaks across episode boundaries (zero bootstrap on `terminated` and `fault`).
+  - Hardware headroom enforced by default: `workers=14` (≥1 core free on 16C/32T) and `vram_headroom_gb=4.0`.
+  - Generous telemetry & artifacts: `config.json`, `metrics.jsonl`, periodic + `latest.pt` + `best.pt`
+    checkpoints (resumable), and periodic fixed-seed evaluations with saved replay recordings.
+"""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import time
+from collections import deque
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from bota_harness import BotaVecEnv, REASONS
+
+from .evaluate import evaluate, load_suite, write_run
+from .model import ControlNet, ModelConfig, OBS_KEYS_REQUIRED, TorchPolicy, configure_device, obs_to_torch
+from .tasks import BaseCombatTask, RewardConfig, make_task
+
+TIME_LIMIT_REASON_ID = REASONS.index("time_limit")
+
+
+@dataclass(frozen=True)
+class PPOConfig:
+    """Hyperparameters and runtime settings for recurrent PPO."""
+
+    # Task & environment
+    task: str = "single_bug"
+    num_envs: int = 112               # 14 workers x 8 envs (sweet spot on 7950X3D + RTX 4090)
+    workers: int = 14                 # keeps >=1 full core free on 16-core / 32-thread CPU
+    frame_skip: int = 4
+    seed: int = 0
+    vram_headroom_gb: float = 4.0
+
+    # Rollout & PPO schedule
+    total_decisions: int = 500_000    # total valid agent decisions (~2M game frames at frame_skip=4)
+    rollout_steps: int = 128          # decisions per env per update (112 x 128 = 14,336 dec/update)
+    seq_len: int = 32                 # truncated BPTT chunk length (must divide rollout_steps)
+    num_minibatches: int = 8          # chunks per update / 8
+    update_epochs: int = 4
+    gamma: float = 0.996
+    gae_lambda: float = 0.95
+    lr: float = 3e-4
+    lr_end: float = 5e-5
+    anneal_lr: bool = True
+    clip_coef: float = 0.2
+    vf_clip_coef: float = 0.2
+    vf_coef: float = 0.5
+    ent_coef: float = 0.015
+    ent_coef_end: float = 0.005
+    anneal_ent: bool = True
+    max_grad_norm: float = 0.5
+    target_kl: float | None = None
+
+    # Logging, checkpointing & periodic evaluation
+    out_dir: str = "runs/train"
+    run_name: str | None = None
+    save_every_updates: int = 10
+    eval_every_updates: int = 10
+    eval_suites: tuple[str, ...] = ("single_bug",)
+    eval_episodes: int = 200          # fast periodic eval; full 500/1000 at end
+    eval_final_episodes: int | None = None
+    eval_record: int = 20             # generous replay recording count
+    eval_deterministic: bool = False
+    eval_envs: int = 56
+    eval_workers: int = 14
+    log_every_updates: int = 1
+    resume: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _git_head() -> str | None:
+    try:
+        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parents[2],
+                                      stderr=subprocess.DEVNULL, text=True)
+        return out.strip()
+    except Exception:
+        return None
+
+
+def compute_gae(
+    rewards: np.ndarray,
+    values: np.ndarray,
+    dones: np.ndarray,
+    valids: np.ndarray,
+    last_value: np.ndarray,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute masked GAE advantages and returns over `(T, N)` rollout buffers.
+
+    `valids[t, i] == False` marks a dummy `NEXT_STEP` autoreset step (never part of an episode).
+    Truncation bootstrapping must already be folded into `rewards[t, i] += gamma * V(s')` with `dones[t, i] = True`.
+    """
+    t_steps, n_envs = rewards.shape
+    adv = np.zeros((t_steps, n_envs), dtype=np.float32)
+    last_gae = np.zeros(n_envs, dtype=np.float32)
+    for t in range(t_steps - 1, -1, -1):
+        next_val = last_value if t == t_steps - 1 else values[t + 1]
+        next_non_term = 1.0 - dones[t].astype(np.float32)
+        delta = rewards[t] + gamma * next_val * next_non_term - values[t]
+        last_gae = np.where(valids[t], delta + gamma * gae_lambda * next_non_term * last_gae, 0.0).astype(np.float32)
+        adv[t] = last_gae
+    returns = adv + values
+    return adv, returns
+
+
+def save_checkpoint(
+    path: Path,
+    *,
+    net: ControlNet,
+    optimizer: torch.optim.Optimizer,
+    ppo_cfg: PPOConfig,
+    reward_cfg: RewardConfig,
+    update: int,
+    global_decisions: int,
+    env_describe: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": 1,
+        "model_state": net.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "model_cfg": net.cfg.to_dict(),
+        "ppo_cfg": ppo_cfg.to_dict(),
+        "reward_cfg": reward_cfg.to_dict(),
+        "update": int(update),
+        "global_decisions": int(global_decisions),
+        "env_describe": env_describe,
+        "extra": extra or {},
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+    return path
+
+
+def load_checkpoint(path: str | Path, device: str | torch.device = "cpu") -> dict[str, Any]:
+    return torch.load(Path(path), map_location=device, weights_only=False)
+
+
+def load_checkpoint_policy(
+    path: str | Path,
+    *,
+    device: str | torch.device | None = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    vram_headroom_gb: float = 4.0,
+) -> TorchPolicy:
+    """Load a saved `.pt` checkpoint directly into a `TorchPolicy` for evaluation or replay generation."""
+    dev = configure_device(device, vram_headroom_gb=vram_headroom_gb)
+    ckpt = load_checkpoint(path, device=dev)
+    net = ControlNet(ModelConfig(**ckpt["model_cfg"]))
+    net.load_state_dict(ckpt["model_state"])
+    label = f"ckpt:{Path(path).stem}" + (":det" if deterministic else "")
+    return TorchPolicy(net, device=dev, deterministic=deterministic, seed=seed, name=label, checkpoint=str(path))
+
+
+def _slice_obs_np(obs: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, np.ndarray]:
+    return {k: v[idx] for k, v in obs.items()}
+
+
+def _run_periodic_eval(
+    net: ControlNet,
+    device: torch.device,
+    suites: Sequence[str],
+    out_dir: Path,
+    *,
+    episodes: int | None,
+    record: int,
+    deterministic: bool,
+    num_envs: int,
+    workers: int,
+    frame_skip: int,
+    seed: int,
+    label: str,
+) -> dict[str, dict[str, Any]]:
+    was_training = net.training
+    net.eval()
+    results_summary: dict[str, dict[str, Any]] = {}
+    try:
+        for s_name in suites:
+            suite = load_suite(s_name, episodes=episodes)
+            pol = TorchPolicy(net, device=device, deterministic=deterministic, seed=seed, name=label)
+            s_out = out_dir / s_name
+            run = evaluate(
+                pol, suite,
+                num_envs=num_envs, workers=workers,
+                record=record, recordings_dir=s_out / "recordings",
+                frame_skip=frame_skip,
+            )
+            write_run(run, s_out)
+            results_summary[s_name] = run.summary
+    finally:
+        if was_training:
+            net.train()
+    return results_summary
+
+
+def train_ppo(
+    ppo_cfg: PPOConfig | None = None,
+    model_cfg: ModelConfig | None = None,
+    reward_cfg: RewardConfig | None = None,
+    task: BaseCombatTask | None = None,
+) -> Path:
+    """Run recurrent PPO training and return the run output directory."""
+    cfg = ppo_cfg or PPOConfig()
+    if cfg.rollout_steps % cfg.seq_len != 0:
+        raise ValueError(f"rollout_steps ({cfg.rollout_steps}) must be divisible by seq_len ({cfg.seq_len})")
+
+    r_cfg = reward_cfg or RewardConfig(gamma=cfg.gamma)
+    if abs(r_cfg.gamma - cfg.gamma) > 1e-6:
+        raise ValueError(f"reward_cfg.gamma ({r_cfg.gamma}) must match ppo_cfg.gamma ({cfg.gamma})")
+
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    device = configure_device(None, vram_headroom_gb=cfg.vram_headroom_gb)
+
+    train_task = task or make_task(cfg.task, reward_cfg=r_cfg)
+    env = BotaVecEnv(
+        num_envs=cfg.num_envs,
+        task=train_task,
+        workers=cfg.workers,
+        frame_skip=cfg.frame_skip,
+        probe=True,
+    )
+
+    try:
+        m_cfg = model_cfg or ModelConfig.from_vocab(env.obs_vocab)
+        net = ControlNet(m_cfg).to(device)
+        optimizer = torch.optim.Adam(net.parameters(), lr=cfg.lr, eps=1e-5)
+
+        start_update = 0
+        global_decisions = 0
+        if cfg.resume:
+            ckpt = load_checkpoint(cfg.resume, device=device)
+            net.load_state_dict(ckpt["model_state"])
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+            start_update = int(ckpt.get("update", 0))
+            global_decisions = int(ckpt.get("global_decisions", 0))
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        run_tag = cfg.run_name or f"{cfg.task}-{m_cfg.core}-{stamp}"
+        run_dir = Path(cfg.out_dir) / run_tag
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_dir = run_dir / "checkpoints"
+        eval_dir = run_dir / "evals"
+
+        env_desc = env.describe()
+        config_doc = {
+            "git_commit": _git_head(),
+            "device": str(device),
+            "params": net.parameter_breakdown(),
+            "ppo": cfg.to_dict(),
+            "model": m_cfg.to_dict(),
+            "reward": r_cfg.to_dict(),
+            "env": env_desc,
+        }
+        (run_dir / "config.json").write_text(json.dumps(config_doc, indent=2, default=str) + "\n", encoding="utf-8")
+
+        # Prepare rollout buffers on CPU (obs_v2 is ~6.7 KB/env -> ~96 MB for 128 x 112)
+        T, N, L = cfg.rollout_steps, cfg.num_envs, cfg.seq_len
+        n_chunks = T // L
+        total_chunks = n_chunks * N
+        if total_chunks < cfg.num_minibatches:
+            raise ValueError(f"total_chunks ({total_chunks}) < num_minibatches ({cfg.num_minibatches})")
+
+        obs_keys = list(OBS_KEYS_REQUIRED) + (["items", "item_mask"] if m_cfg.use_items else [])
+        obs, info = env.reset(seed=cfg.seed)
+        train_task.on_reset(info["probe"], env.probe_names)
+
+        obs_buf = {k: np.empty((T, *obs[k].shape), dtype=obs[k].dtype) for k in obs_keys}
+        actions_buf = np.empty((T, N, 4), dtype=np.int64)
+        logp_buf = np.empty((T, N), dtype=np.float32)
+        values_buf = np.empty((T, N), dtype=np.float32)
+        rewards_buf = np.empty((T, N), dtype=np.float32)
+        dones_buf = np.empty((T, N), dtype=bool)
+        valids_buf = np.empty((T, N), dtype=bool)
+        resets_buf = np.empty((T, N), dtype=bool)
+        chunk_h0 = (
+            torch.zeros((n_chunks, 1, N, m_cfg.d_trunk), dtype=torch.float32, device=device)
+            if m_cfg.core == "gru" else None
+        )
+
+        h = net.initial_hidden(N, device=device)
+        is_reset_obs = np.ones(N, dtype=bool)
+
+        recent_eps: deque[dict[str, Any]] = deque(maxlen=400)
+        num_updates = max(1, math.ceil((cfg.total_decisions - global_decisions) / (T * N)))
+        best_eval_score = -1.0
+        t_train0 = time.perf_counter()
+
+        metrics_path = run_dir / "metrics.jsonl"
+        print(
+            f"[PPO] run={run_tag} device={device} params={net.parameter_breakdown()['total']:,} "
+            f"envs={N} workers={cfg.workers} T={T} L={L} updates={num_updates} target_dec={cfg.total_decisions:,}",
+            flush=True,
+        )
+
+        for rel_u in range(1, num_updates + 1):
+            update = start_update + rel_u
+            frac = min(1.0, (rel_u - 1) / max(1, num_updates - 1)) if num_updates > 1 else 0.0
+            cur_lr = cfg.lr + (cfg.lr_end - cfg.lr) * frac if cfg.anneal_lr else cfg.lr
+            cur_ent = cfg.ent_coef + (cfg.ent_coef_end - cfg.ent_coef) * frac if cfg.anneal_ent else cfg.ent_coef
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
+
+            # ---- 1. Collect rollout (T steps across N envs) ----
+            net.eval()
+            t_roll0 = time.perf_counter()
+            step_faults = 0
+            for t in range(T):
+                if chunk_h0 is not None and (t % L == 0):
+                    assert h is not None
+                    chunk_h0[t // L].copy_(h)
+
+                for k in obs_keys:
+                    obs_buf[k][t] = obs[k]
+                resets_buf[t] = is_reset_obs
+
+                t_obs = obs_to_torch(obs, device, include_items=m_cfg.use_items)
+                act_t, lp_t, _, val_t, next_h = net.act_step(t_obs, h)
+                act_np = act_t.cpu().numpy()
+
+                next_obs, rew, term, trunc, info = env.step(act_np)
+                was_reset = info["reset"]
+                valid = ~was_reset
+
+                actions_buf[t] = act_np
+                logp_buf[t] = lp_t.cpu().numpy()
+                values_buf[t] = val_t.cpu().numpy()
+                rewards_buf[t] = rew
+                valids_buf[t] = valid
+
+                # Truncation bootstrapping on time_limit (true final obs is in `next_obs` under NEXT_STEP autoreset)
+                trunc_boot = valid & trunc & (info["reason"] == TIME_LIMIT_REASON_ID)
+                if trunc_boot.any():
+                    b_idx = np.flatnonzero(trunc_boot)
+                    b_obs = obs_to_torch(_slice_obs_np(next_obs, b_idx), device, include_items=m_cfg.use_items)
+                    b_h = next_h[:, b_idx] if next_h is not None else None
+                    with torch.no_grad():
+                        _, b_val, _ = net.forward_step(b_obs, b_h)
+                    rewards_buf[t, b_idx] += cfg.gamma * b_val.cpu().numpy()
+
+                dones_buf[t] = valid & (term | trunc)
+
+                # Reset GRU hidden state for envs that just completed a dummy autoreset step
+                if was_reset.any() and next_h is not None:
+                    r_idx = np.flatnonzero(was_reset)
+                    next_h = next_h.clone()
+                    next_h[:, r_idx, :] = 0.0
+                is_reset_obs = was_reset.copy()
+                h = next_h
+                obs = next_obs
+
+                if "_result" in info:
+                    for i in np.flatnonzero(info["_result"]):
+                        res = info["result"][i]
+                        if res.reason in ("fault", "unreviewed"):
+                            step_faults += 1
+                        recent_eps.append({
+                            "success": bool(res.success),
+                            "death": res.reason == "death",
+                            "timeout": res.reason == "time_limit",
+                            "ret": float(res.total_reward),
+                            "secs": float(res.play_frames / 60.0),
+                            "dmg_in": float(res.events.get("damage_taken", 0.0)),
+                            "dmg_out": float(res.events.get("damage_dealt", 0.0)),
+                            "kills": float(res.events.get("kills", 0.0)),
+                        })
+
+            roll_secs = time.perf_counter() - t_roll0
+            valid_decisions = int(valids_buf.sum())
+            global_decisions += valid_decisions
+
+            # Bootstrap value at end of rollout for ongoing episodes
+            with torch.no_grad():
+                last_obs_t = obs_to_torch(obs, device, include_items=m_cfg.use_items)
+                _, last_val_t, _ = net.forward_step(last_obs_t, h)
+                last_val = last_val_t.cpu().numpy()
+
+            adv_np, ret_np = compute_gae(
+                rewards_buf, values_buf, dones_buf, valids_buf, last_val, cfg.gamma, cfg.gae_lambda
+            )
+            valid_adv = adv_np[valids_buf]
+            adv_mean = float(valid_adv.mean()) if len(valid_adv) else 0.0
+            adv_std = float(valid_adv.std()) if len(valid_adv) else 1.0
+            adv_norm = (adv_np - adv_mean) / (adv_std + 1e-8)
+
+            # Explained variance over valid transitions
+            y_true = ret_np[valids_buf]
+            y_pred = values_buf[valids_buf]
+            var_y = float(np.var(y_true)) if len(y_true) else 0.0
+            explained_var = float(1.0 - np.var(y_true - y_pred) / var_y) if var_y > 1e-8 else 0.0
+
+            # ---- 2. Sequence-chunked PPO update ----
+            # Reshape (T, N, ...) -> (n_chunks, L, N, ...) -> (C = n_chunks * N, L, ...)
+            def _to_chunks(arr: np.ndarray) -> np.ndarray:
+                sh = arr.shape[2:]
+                return arr.reshape(n_chunks, L, N, *sh).transpose(0, 2, 1, *range(3, 3 + len(sh))).reshape(total_chunks, L, *sh)
+
+            c_obs = {k: _to_chunks(obs_buf[k]) for k in obs_keys}
+            c_act = _to_chunks(actions_buf)
+            c_lp = _to_chunks(logp_buf)
+            c_val = _to_chunks(values_buf)
+            c_adv = _to_chunks(adv_norm)
+            c_ret = _to_chunks(ret_np)
+            c_valid = _to_chunks(valids_buf)
+            c_reset = _to_chunks(resets_buf)
+            c_h0 = chunk_h0.permute(1, 0, 2, 3).reshape(1, total_chunks, m_cfg.d_trunk) if chunk_h0 is not None else None
+
+            net.train()
+            t_upd0 = time.perf_counter()
+            pg_losses, v_losses, entropies, kls, clipfracs, gnorms = [], [], [], [], [], []
+            chunk_idx = np.arange(total_chunks)
+            mb_size = total_chunks // cfg.num_minibatches
+
+            stop_early = False
+            for _ in range(cfg.update_epochs):
+                np.random.shuffle(chunk_idx)
+                for start in range(0, total_chunks, mb_size):
+                    mb = chunk_idx[start : start + mb_size]
+                    if len(mb) == 0:
+                        continue
+                    # Convert (mb, L, ...) -> (L, mb, ...) on GPU
+                    mb_obs: dict[str, torch.Tensor] = {}
+                    for k in obs_keys:
+                        arr = np.ascontiguousarray(np.swapaxes(c_obs[k][mb], 0, 1))
+                        t_arr = torch.from_numpy(arr)
+                        if k.endswith("_mask"):
+                            mb_obs[k] = t_arr.to(device=device, dtype=torch.bool, non_blocking=True)
+                        elif arr.dtype == np.uint8:
+                            mb_obs[k] = t_arr.to(device=device, dtype=torch.uint8, non_blocking=True)
+                        else:
+                            mb_obs[k] = t_arr.to(device=device, dtype=torch.float32, non_blocking=True)
+
+                    mb_act = torch.from_numpy(np.ascontiguousarray(c_act[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                    mb_old_lp = torch.from_numpy(np.ascontiguousarray(c_lp[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                    mb_old_v = torch.from_numpy(np.ascontiguousarray(c_val[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                    mb_adv = torch.from_numpy(np.ascontiguousarray(c_adv[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                    mb_ret = torch.from_numpy(np.ascontiguousarray(c_ret[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                    mb_valid = torch.from_numpy(np.ascontiguousarray(c_valid[mb].swapaxes(0, 1))).to(device, dtype=torch.float32, non_blocking=True)
+                    mb_reset = torch.from_numpy(np.ascontiguousarray(c_reset[mb].swapaxes(0, 1))).to(device, dtype=torch.bool, non_blocking=True)
+                    mb_h0 = c_h0[:, mb, :].contiguous() if c_h0 is not None else None
+
+                    denom = mb_valid.sum().clamp(min=1.0)
+                    new_lp, ent, new_v = net.evaluate_actions(mb_obs, mb_act, hidden0=mb_h0, resets_seq=mb_reset)
+
+                    log_ratio = new_lp - mb_old_lp
+                    ratio = log_ratio.exp()
+                    with torch.no_grad():
+                        approx_kl = (((ratio - 1.0) - log_ratio) * mb_valid).sum() / denom
+                        clipfrac = (((ratio - 1.0).abs() > cfg.clip_coef).float() * mb_valid).sum() / denom
+
+                    pg1 = -mb_adv * ratio
+                    pg2 = -mb_adv * ratio.clamp(1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
+                    pg_loss = (torch.maximum(pg1, pg2) * mb_valid).sum() / denom
+
+                    if cfg.vf_clip_coef > 0:
+                        v_unclipped = (new_v - mb_ret) ** 2
+                        v_clipped = mb_old_v + (new_v - mb_old_v).clamp(-cfg.vf_clip_coef, cfg.vf_clip_coef)
+                        v_loss = 0.5 * (torch.maximum(v_unclipped, (v_clipped - mb_ret) ** 2) * mb_valid).sum() / denom
+                    else:
+                        v_loss = 0.5 * (((new_v - mb_ret) ** 2) * mb_valid).sum() / denom
+
+                    ent_mean = (ent * mb_valid).sum() / denom
+                    loss = pg_loss + cfg.vf_coef * v_loss - cur_ent * ent_mean
+
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    gn = float(nn.utils.clip_grad_norm_(net.parameters(), cfg.max_grad_norm).item())
+                    optimizer.step()
+
+                    pg_losses.append(float(pg_loss.item()))
+                    v_losses.append(float(v_loss.item()))
+                    entropies.append(float(ent_mean.item()))
+                    kls.append(float(approx_kl.item()))
+                    clipfracs.append(float(clipfrac.item()))
+                    gnorms.append(gn)
+
+                    if cfg.target_kl is not None and float(approx_kl.item()) > cfg.target_kl:
+                        stop_early = True
+                        break
+                if stop_early:
+                    break
+
+            upd_secs = time.perf_counter() - t_upd0
+            total_secs = time.perf_counter() - t_train0
+            step_secs = roll_secs + upd_secs
+            dec_per_sec = valid_decisions / max(step_secs, 1e-6)
+
+            ep_stats: dict[str, float] = {}
+            if recent_eps:
+                ep_stats = {
+                    "ep_n": float(len(recent_eps)),
+                    "win_rate": float(np.mean([e["success"] for e in recent_eps])),
+                    "death_rate": float(np.mean([e["death"] for e in recent_eps])),
+                    "timeout_rate": float(np.mean([e["timeout"] for e in recent_eps])),
+                    "return_mean": float(np.mean([e["ret"] for e in recent_eps])),
+                    "secs_mean": float(np.mean([e["secs"] for e in recent_eps])),
+                    "dmg_in_mean": float(np.mean([e["dmg_in"] for e in recent_eps])),
+                    "dmg_out_mean": float(np.mean([e["dmg_out"] for e in recent_eps])),
+                }
+
+            row: dict[str, Any] = {
+                "update": update,
+                "decisions": global_decisions,
+                "frames": global_decisions * cfg.frame_skip,
+                "wall_secs": round(total_secs, 2),
+                "roll_secs": round(roll_secs, 3),
+                "upd_secs": round(upd_secs, 3),
+                "dec_per_sec": round(dec_per_sec, 1),
+                "frames_per_sec": round(dec_per_sec * cfg.frame_skip, 1),
+                "lr": cur_lr,
+                "ent_coef": cur_ent,
+                "pg_loss": float(np.mean(pg_losses)),
+                "v_loss": float(np.mean(v_losses)),
+                "entropy": float(np.mean(entropies)),
+                "approx_kl": float(np.mean(kls)),
+                "clipfrac": float(np.mean(clipfracs)),
+                "grad_norm": float(np.mean(gnorms)),
+                "explained_var": explained_var,
+                "faults": step_faults,
+                "vram_mb": round(torch.cuda.max_memory_allocated(device) / 1e6, 1) if device.type == "cuda" else 0.0,
+                **ep_stats,
+            }
+
+            # ---- 3. Periodic checkpointing & evaluation ----
+            is_last = rel_u == num_updates
+            if cfg.save_every_updates > 0 and (rel_u % cfg.save_every_updates == 0 or is_last):
+                save_checkpoint(
+                    ckpt_dir / f"ckpt_u{update:04d}.pt",
+                    net=net, optimizer=optimizer, ppo_cfg=cfg, reward_cfg=r_cfg,
+                    update=update, global_decisions=global_decisions, env_describe=env_desc,
+                )
+                save_checkpoint(
+                    ckpt_dir / "latest.pt",
+                    net=net, optimizer=optimizer, ppo_cfg=cfg, reward_cfg=r_cfg,
+                    update=update, global_decisions=global_decisions, env_describe=env_desc,
+                )
+
+            if cfg.eval_suites and cfg.eval_every_updates > 0 and (rel_u % cfg.eval_every_updates == 0 or is_last):
+                ev_eps = cfg.eval_final_episodes if is_last else cfg.eval_episodes
+                ev_out = eval_dir / f"u{update:04d}"
+                ev_sum = _run_periodic_eval(
+                    net, device, cfg.eval_suites, ev_out,
+                    episodes=ev_eps, record=cfg.eval_record,
+                    deterministic=cfg.eval_deterministic,
+                    num_envs=cfg.eval_envs, workers=cfg.eval_workers,
+                    frame_skip=cfg.frame_skip, seed=cfg.seed,
+                    label=f"{run_tag}:u{update}",
+                )
+                row["eval"] = {
+                    s_name: {
+                        "win": s["success"]["rate"] if s["success"] else 0.0,
+                        "death": s["death"]["rate"],
+                        "dmg_in": s["per_episode_mean"]["damage_taken"],
+                        "win_med_s": s["seconds_to_success"]["median"] if s["seconds_to_success"] else None,
+                    }
+                    for s_name, s in ev_sum.items()
+                }
+                mean_win = float(np.mean([v["win"] for v in row["eval"].values()]))
+                if mean_win >= best_eval_score:
+                    best_eval_score = mean_win
+                    save_checkpoint(
+                        ckpt_dir / "best.pt",
+                        net=net, optimizer=optimizer, ppo_cfg=cfg, reward_cfg=r_cfg,
+                        update=update, global_decisions=global_decisions, env_describe=env_desc,
+                        extra={"eval": row["eval"]},
+                    )
+
+            with open(metrics_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+
+            if cfg.log_every_updates > 0 and (rel_u % cfg.log_every_updates == 0 or is_last or "eval" in row):
+                win_s = f"win={100*row['win_rate']:5.1f}% die={100*row['death_rate']:4.1f}% ret={row['return_mean']:+5.2f} dmg={row['dmg_in_mean']:.2f}" if "win_rate" in row else "warming up"
+                ev_s = ""
+                if "eval" in row:
+                    ev_s = " | EVAL " + " ".join(f"{k}:{100*v['win']:.1f}%" for k, v in row["eval"].items())
+                print(
+                    f"[u{update:04d} dec={global_decisions:8,d}] {dec_per_sec:6.0f} dec/s "
+                    f"(roll {roll_secs:.2f}s upd {upd_secs:.2f}s) | {win_s} | "
+                    f"ent={row['entropy']:.2f} kl={row['approx_kl']:.4f} ev={explained_var:+.2f}{ev_s}",
+                    flush=True,
+                )
+
+        return run_dir
+    finally:
+        env.close()

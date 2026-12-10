@@ -155,7 +155,11 @@ BASELINES = {"null": NullPolicy, "uniform": UniformRandomPolicy, "sticky": Stick
 
 
 def make_policy(spec: str, seed: int = 0) -> Policy:
-    """A baseline from a short spec: "null", "uniform", "sticky" or "sticky:<hold>"."""
+    """Build a policy from a short spec:
+      - "null", "uniform", "sticky", "sticky:<hold>"
+      - "untrained" | "untrained:gru" | "untrained:mlp" (append ":det" for argmax)
+      - "ckpt:<path>" | "ckpt:<path>:det"
+    """
     name, _, arg = spec.partition(":")
     if name == "null" and not arg:
         return NullPolicy()
@@ -163,4 +167,18 @@ def make_policy(spec: str, seed: int = 0) -> Policy:
         return UniformRandomPolicy(seed=seed)
     if name == "sticky":
         return StickyRandomPolicy(hold=int(arg) if arg else 8, seed=seed)
-    raise ValueError(f"unknown policy {spec!r}; available: null, uniform, sticky[:hold]")
+    if name == "untrained":
+        import torch
+        from .model import ControlNet, ModelConfig, TorchPolicy, load_obs_vocab
+        parts = [p for p in arg.split(":") if p]
+        det = "det" in parts
+        core = "mlp" if "mlp" in parts else "gru"
+        torch.manual_seed(int(seed))
+        net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v2"), core=core))
+        return TorchPolicy(net, deterministic=det, seed=seed, name=spec)
+    if name == "ckpt" and arg:
+        from .ppo import load_checkpoint_policy
+        det = arg.endswith(":det")
+        ckpt_path = arg[:-4] if det else arg
+        return load_checkpoint_policy(ckpt_path, deterministic=det, seed=seed)
+    raise ValueError(f"unknown policy {spec!r}; available: null, uniform, sticky[:hold], untrained[:gru|mlp][:det], ckpt:<path>[:det]")

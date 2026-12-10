@@ -51,11 +51,15 @@ class Suite:
     scenario: dict[str, Any]          # without seed
     seeds: tuple[str, ...]
     success: tuple[str, ...]          # end reasons that count as success
+    obs: str | None = None            # optional override (e.g. "none" for unreviewed baseline suites)
 
     def describe(self) -> dict[str, Any]:
-        return {"name": self.name, "description": self.description, "scenario": self.scenario,
-                "episodes": len(self.seeds), "first_seed": self.seeds[0], "last_seed": self.seeds[-1],
-                "success": list(self.success)}
+        out = {"name": self.name, "description": self.description, "scenario": self.scenario,
+               "episodes": len(self.seeds), "first_seed": self.seeds[0], "last_seed": self.seeds[-1],
+               "success": list(self.success)}
+        if self.obs is not None:
+            out["obs"] = self.obs
+        return out
 
 
 def load_suite(name_or_path: str | os.PathLike, episodes: int | None = None) -> Suite:
@@ -80,7 +84,7 @@ def load_suite(name_or_path: str | os.PathLike, episodes: int | None = None) -> 
     if episodes is not None:
         seeds = seeds[:int(episodes)]
     return Suite(name=path.stem, description=spec.get("description", ""), scenario=scenario, seeds=tuple(seeds),
-                 success=tuple(spec.get("success", ())))
+                 success=tuple(spec.get("success", ())), obs=spec.get("obs"))
 
 
 def list_suites() -> dict[str, str]:
@@ -131,6 +135,7 @@ def summarize(results: Sequence[EpisodeResult], suite: Suite) -> dict[str, Any]:
     rate = lambda k: {"count": k, "rate": k / n if n else 0.0, "ci95": list(wilson(k, n))}
     wins = [r for r in results if r.success]
     secs = np.array([r.play_frames / 60 for r in wins]) if wins else np.zeros(0)
+    all_secs = np.array([r.play_frames / 60 for r in results]) if n else np.zeros(0)
     ev = lambda name: float(np.mean([r.events.get(name, 0.0) for r in results])) if n else 0.0
     return {
         "episodes": n,
@@ -140,7 +145,11 @@ def summarize(results: Sequence[EpisodeResult], suite: Suite) -> dict[str, Any]:
         "reasons": dict(sorted(reasons.items())),
         "seconds_to_success": ({"median": float(np.median(secs)), "p25": float(np.percentile(secs, 25)),
                                 "p75": float(np.percentile(secs, 75))} if len(secs) else None),
-        "per_episode_mean": {name: ev(name) for name in ("damage_taken", "kills", "shots", "pushes", "actives", "denied")},
+        "seconds_played": ({"mean": float(np.mean(all_secs)), "median": float(np.median(all_secs)),
+                            "p25": float(np.percentile(all_secs, 25)),
+                            "p75": float(np.percentile(all_secs, 75))} if len(all_secs) else None),
+        "per_episode_mean": {name: ev(name) for name in ("damage_taken", "damage_dealt", "kills", "boss_kills",
+                                                         "shots", "pushes", "actives", "denied")},
         "decisions_mean": float(np.mean([r.decisions for r in results])) if n else 0.0,
     }
 
@@ -168,6 +177,8 @@ def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int |
     to_record = set(suite.seeds[:max(0, int(record))])
     if to_record and recordings_dir is None:
         raise ValueError("record > 0 needs recordings_dir")
+    if "obs" not in env_kwargs and suite.obs is not None:
+        env_kwargs["obs"] = suite.obs
     task = _SeedQueue(suite)
     env = BotaVecEnv(num_envs, task, workers=workers, record=bool(to_record), **env_kwargs)
     pending = set(suite.seeds)
