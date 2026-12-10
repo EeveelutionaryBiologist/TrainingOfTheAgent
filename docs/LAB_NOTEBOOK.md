@@ -444,6 +444,122 @@ Matches `uniform` closely as expected from `gain=0.01` actor head initialization
 - **Next:** Launch **Goal 0b** training on `goal0_mix` (randomized layouts, doors, swarms, Memory Leaks, pits/spikes,
   and variable starting HP) and evaluate across `single_bug`, `bug_swarm`, `custom_arena`, and `mixed_room`!
 
+---
+
+## Entry 6 — 2026-12-10: Goal 0b (`goal0_mix_v1`) Breakthrough Across All Four `obs_v2` Suites
+
+### Run Setup & Harness Fix
+
+- **Task:** `goal0_mix` (4 difficulty buckets with weights `0.20 / 0.35 / 0.30 / 0.15`, randomized seeds, 26+ game
+  layouts + `custom_arena`, randomized entry doors, variable low starting HP in bucket 3).
+- **Model / PPO:** `ControlNet` GRU-256 + reactive skip (`803,131` params), `Goal0Reward v1` (`γ = 0.996`, `λ = 0.95`),
+  `112` envs × `14` workers, `T = 128`, `L = 32`, `epochs = 4`, `minibatches = 8`, `lr = 3e-4 → 5e-5`,
+  `ent = 0.015 → 0.005`, `2,000,000` decisions (`8M` game frames, 140 updates).
+- **Bug caught & fixed mid-run:** At `u0060`, forcing a random door (`left`) hit 9 consecutive seeds without an
+  unlocked normal room behind `left` (`BotaVecEnv`'s default `max_reset_retries=8`). Bumped `max_reset_retries=32`
+  in `ppo.py`, fixed progress-based LR/entropy annealing on resume, and **resumed live from checkpoint `u0040`**
+  (`runs/train/goal0_mix_v1/checkpoints/latest.pt`), simultaneously validating R15 checkpoint resume end-to-end.
+- **Throughput & resources:** Sustained **`8.4k–8.9k` decisions/s** (`~33.5k–35.5k` game frames/s, ~560–590× real time;
+  ~0.80 s rollout + ~0.84 s update), **~6.5 min** total training time across 140 updates, peak VRAM **~1.1 GB**.
+
+### Learning Curve (Periodic Evals, Stochastic Policy)
+
+| Update (Decisions) | `single_bug` | `bug_swarm` | `custom_arena` | `mixed_room` | Train Win / Die / Return |
+|---|---:|---:|---:|---:|---|
+| Step 0 (`untrained:gru`) | 72.3% | 16.4% | 10.2% | 1.4% | — |
+| `u0020` (`286k`, n=100) | 74.0% | 12.0% | 21.0% | 13.0% | 24.2% / 47.0% / -2.99 |
+| `u0040` (`572k`, n=100) | 100.0% | 81.0% | 47.0% | 40.0% | 51.2% / 29.5% / -0.78 |
+| `u0060` (`858k`, n=100) | 100.0% | 94.0% | 70.0% | 75.0% | 81.8% / 13.2% / +1.64 |
+| `u0080` (`1.14M`, n=100) | 100.0% | 96.0% | 81.0% | 83.0% | — |
+| `u0100` (`1.43M`, n=100) | 100.0% | 99.0% | 92.0% | 98.0% | — |
+| `u0120` (`1.71M`, n=100) | 100.0% | 100.0% | 98.0% | 95.0% | 91.8% / 6.0% / +3.13 |
+| **`u0140` (`2.00M`, n=500)** | **100.0%** | **100.0%** | **93.6%** | **96.8%** | 92.8% / 4.8% / +3.35 |
+
+### Final 500-Seed Head-to-Head vs. Baselines (`u0140` Stochastic & Deterministic)
+
+| Suite | Policy | Win % (95% CI) | Death % | Timeout % | Median Win | Dmg In | Pushes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`single_bug`** | Best random (`uniform`) | 76.1% [73.4–78.6] | 0.5% | 23.4% | 27.5 s | 2.27 | ~1.00 |
+| | `goal0_mix_v1` (`u0140` stoch) | **100.0%** [99.2–100.0] | **0.0%** | **0.0%** | **3.16 s** | 0.18 | 0.06 |
+| | `goal0_mix_v1` (`u0140` det) | **100.0%** [99.2–100.0] | **0.0%** | **0.0%** | 3.3 s | **0.04** | — |
+| **`bug_swarm`** | Best random (`uniform`) | 17.6% [14.5–21.2] | 15.2% | 67.2% | 49.2 s | 3.52 | ~1.00 |
+| | `goal0_mix_v1` (`u0140` stoch) | **100.0%** [99.2–100.0] | **0.0%** | **0.0%** | 12.97 s | 1.06 | 0.17 |
+| | `goal0_mix_v1` (`u0140` det) | 99.6% [98.6–99.9] | **0.0%** | 0.4% | **10.6 s** | **0.97** | — |
+| **`custom_arena`** | Best random (`uniform`) | 10.4% [8.0–13.4] | 65.4% | 24.2% | 34.7 s | 5.41 | ~1.00 |
+| | `goal0_mix_v1` (`u0140` stoch) | **93.6%** [91.1–95.4] | 3.6% | **2.8%** | 11.87 s | 2.73 | 0.81 |
+| | `goal0_mix_v1` (`u0140` det) | 79.4% [75.6–82.7] | **1.4%** | 19.2% | **10.4 s** | **2.38** | — |
+| **`mixed_room`** | Best random (`sticky:8`) | 6.2% [4.4–8.7] | 90.2% | 3.6% | 31.6 s | 5.75 | ~1.00 |
+| | `goal0_mix_v1` (`u0140` stoch) | **96.8%** [94.9–98.0] | 3.2% | **0.0%** | 12.03 s | **1.86** | 0.99 |
+| | `goal0_mix_v1` (`u0140` det) | 91.4% [88.6–93.6] | **1.8%** | 6.8% | **12.0 s** | 2.14 | — |
+
+### Key Scientific Observations
+
+1. **Emergent tactical Force Push usage:** Without any bomb-specific reward, the single policy learned to *conserve*
+   Force Push on easy rooms (`0.06` pushes/ep on `single_bug`, `0.17` on `bug_swarm`, avoiding self-blast damage) while
+   *deploying* it reliably (`0.99`/ep) to break up the high-threat `mixed_room` pack!
+2. **Stochastic vs. greedy (`argmax`) failure mode:** Deterministic decoding cuts deaths and damage even further
+   (`0.04` dmg/ep on `single_bug`, `1.4%` death on `custom_arena`), *but* introduces timeouts (`19.2%` on `custom_arena`,
+   `6.8%` on `mixed_room`) from greedy limit-cycles behind pits/pillars. Stochastic (or low-temperature) decoding breaks
+   symmetry cleanly.
+3. **Goal 0b is decisively achieved** across all four `obs_v2` target rooms in a single 6.5-minute run.
+
+### Next Milestone: `obs_v3` → Ranged Dodging (`ranged_enemies`) & The Monolith (`boss_monolith`)
+
+To bring `ranged_enemies` (`flaky_test`, `spaghetti_code`) and `boss_monolith` (`monolith` + `microservice`) under
+fair observation for Goal 0c:
+1. Review the draw/update code for `flaky_test`, `spaghetti_code`, `monolith`, and `microservice` in
+   `BindingOfTheAgent` (`src/entities/enemy.js`, `src/entities/boss.js`).
+2. Add their fair views to `js/core/observe.js`, bump `obs_v2` → `obs_v3`, freeze `schema/obs_v3.json`, update
+   `docs/observation-spec.md`, and pass all renderer cross-checks and leak tests.
+3. Expand the training mixture (keeping strong rehearsal on `goal0_mix`) to tackle `ranged_enemies` and `boss_monolith`!
+
+---
+
+## Entry 7 — 2026-12-10: Replay Notes & Fair Observation `v3` (`ranged_enemies` + `boss_monolith`)
+
+### Replay Inspection Note (`goal0_mix_v1`)
+
+- **User replay observation:** In `goal0_mix_v1` replays, the agent still catches / "hangs" on block and rock corners
+  frequently — directly explaining the deterministic (`argmax`) timeouts on `custom_arena` (19.2%) and `mixed_room`
+  (6.8%).
+- **Plan:** Keep this logged as a known behavior to re-check after longer / richer training before adding targeted
+  grid-encoder tweaks (e.g., local 3×3 neighborhood sampling or explicit wall-clearance features).
+
+### Observation `v3` (`js/core/observe.js`, `schema/obs_v3.json`, `docs/observation-spec.md`)
+
+Extended the fair observation allowlist from `v2` (`6,708` B/env) to **`v3` (`7,348` B/env)** so ranged dodging and
+The Monolith boss fight run under strict §3.3 rules:
+
+- **Newly reviewed entities:**
+  - `microservice` (body-only `chase`, Monolith Phase-2 minion)
+  - `spaghetti_code` (body-only `shooter`; pre-shot scale wobble already visible in `enemies.scale`, 3-shot `shot_enemy` fan)
+  - `flaky_test` (`blink` with reviewed `drawOver`: contracting white circle during last 0.35 s before shot → `telegraph_kind = windup`, `telegraph = k ∈ [0, 1]`; fade/teleport visible via `alpha = 0.08` + shadow)
+  - `monolith` (first reviewed boss, `REVIEWED_BOSSES = ["monolith"]`): swaps sprite `boss_monolith` → `boss_monolith_cracked`
+    in Phase 2; visual height `z = lift + air` above shadow baseline; `telegraph_kind = ring` (stomp ground ring),
+    `telegraph_kind = target` + `(tx, ty)` (leap target ring), `telegraph_kind = windup` (glowing eyes / `"!"` / decompose).
+    Bosses keep `hp_shown = 0` (`drawHpBar` never draws on bosses; boss bar is in `hud`).
+- **Schema additions (`enemies`: `32 × 15` → `32 × 20`):**
+  - Added general reusable columns `z`, `telegraph_kind`, `telegraph`, `tx`, `ty` and vocabulary
+    `telegraph_kinds = ["windup", "ring", "target"]` + 5 sprites (`enemy_flaky_test`, `enemy_spaghetti_code`,
+    `enemy_microservice`, `boss_monolith`, `boss_monolith_cracked`).
+- **Model (`src/bota_agent/model.py`):**
+  - Updated `EntityEncoder` to consume `z`, `telegraph`, one-hot `telegraph_kind`, and **isotropic ego-centric target
+    offsets** `(tx - px)/960, (ty - py)/960, dist/960` (masked to 0 unless `telegraph_kind == target`) → **803,787**
+    trainable params (`+656` over `v2`).
+- **Scenarios & Evals:**
+  - Removed `"observation": "none"` from `scenarios/ranged_enemies.json`, `scenarios/boss_monolith.json`,
+    `evals/ranged_enemies.json`, and `evals/boss_monolith.json` (and regenerated `scenarios/README.md`).
+  - Added `"observation": "none"` to `scenarios/single_boss.json` (uses unreviewed `dangling_pointer`).
+- **Verification:** **59/59 JS tests** (including full renderer cross-checks for `flaky_test`, `spaghetti_code`,
+  `microservice`, and `monolith` Phase 1 & 2 + hidden-state non-interference) and **69/69 Python tests** passed.
+
+### Ready for Goal 0c
+
+Next step: define a Goal 0c task mixture (adding `ranged_enemies` + `boss_monolith` while keeping ~30% rehearsal on
+`goal0_mix`), run the `untrained:gru` `obs_v3` baseline on `ranged_enemies` & `boss_monolith`, and train!
+
+
+
 
 
 

@@ -1,8 +1,8 @@
-# Observation spec, version 2
+# Observation spec, version 3
 
-Status: version 1 built 2026-11-16 and reviewed 2026-11-18; version 2 carries out that review (see the end).
-Code: `js/core/observe.js`. Frozen layout: `schema/obs_v2.json` (`schema/obs_v1.json` is kept as the record of
-version 1).
+Status: version 1 built 2026-11-16 and reviewed 2026-11-18; version 2 carried out that review; version 3 (2026-12-10)
+adds reviewed views for `flaky_test`, `spaghetti_code`, `microservice`, and `monolith` (with general telegraph & height columns).
+Code: `js/core/observe.js`. Frozen layout: `schema/obs_v3.json` (`schema/obs_v1.json` and `schema/obs_v2.json` are kept as records).
 Tests: `js/test/observe.test.js` (what it may contain), `tests/test_observation.py` (transport).
 
 ## The rule and how it is enforced
@@ -34,7 +34,7 @@ hearts. Type indices start at 1; 0 means none. Nothing is normalised; that is th
 |---|---|---|
 | `player` | 29 | position, velocity, pose, and the HUD bar values |
 | `hud` | 11 | floor number, clock, boss bar, list totals |
-| `enemies`, `enemy_mask` | 32 × 15, 32 | visible enemies, nearest first |
+| `enemies`, `enemy_mask` | 32 × 20, 32 | visible enemies & reviewed bosses, nearest first |
 | `shots`, `shot_mask` | 96 × 8, 96 | projectiles of both sides and bombs, nearest first |
 | `pickups`, `pickup_mask` | 16 × 9, 16 | things on the floor, nearest first |
 | `tiles` | 9 × 15 | tile class as drawn |
@@ -43,7 +43,7 @@ hearts. Type indices start at 1; 0 means none. Nothing is normalised; that is th
 | `minimap` | 5 × 7 × 8 | the minimap window around the current room |
 | `items`, `item_mask` | 64, 64 | passive items held, in pickup order |
 
-6,708 bytes per environment. Lists are sorted by distance to the player's sprite, then by position. Above a cap
+7,348 bytes per environment. Lists are sorted by distance to the player's sprite, then by position. Above a cap
 the nearest are kept and `hud.*_total` reports how many are on screen.
 
 ### `player`
@@ -85,7 +85,11 @@ the nearest are kept and `hud.*_total` reports how many are on screen.
 | `flash` | hit flash |
 | `frozen` | frost shimmer |
 | `flying` | the shadow is drawn lower |
-| `hp_shown`, `hp_ratio` | the health bar, only while the Code Review item draws it (`drawHpBar`) |
+| `hp_shown`, `hp_ratio` | the health bar, only while the Code Review item draws it (`drawHpBar`; never on bosses) |
+| `z` | visual height of the sprite above its ground/shadow baseline in px (`boss.js` `lift + air` for Monolith; 0 for grounded/ordinary enemies) |
+| `telegraph_kind` | visible telegraph drawn on/around the enemy (`vocab.telegraph_kinds`: 0 none, 1 `windup` glow/ring/mark, 2 `ring` expanding ground stomp ring, 3 `target` landing target ring) |
+| `telegraph` | visual progress / intensity in `[0, 1]` of the drawn telegraph (0 when none is drawn) |
+| `tx`, `ty` | room coordinates of the drawn ground target ring when `telegraph_kind == target` (e.g. Monolith leap), else `0, 0` |
 
 An enemy with neither a visible sprite nor a shadow is not listed.
 
@@ -154,6 +158,10 @@ Only these may appear. Everything else in the game is behind the gate.
 | **Null Pointer** (`null_pointer`, `fly_chase`) | Body only, flying: heads for the player with a wobble. | The wobble phase. Hit points. |
 | **Memory Leak** (`memory_leak`, `split`) | Body only; grows slowly (visible as `scale` and `r`); splits into Leaklets when killed. | Hit points. How many Leaklets come out (two, three if fully grown; the size that decides it is visible). |
 | **Leaklet** (`leaklet`, `chase`) | Body only: walks toward the player around obstacles. Fades in for 0.3 s after the split. | Its path plan. Hit points. |
+| **Microservice** (`microservice`, `chase`) | Body only: Monolith's Phase-2 minion; walks toward the player around obstacles. | Its path plan. Hit points. |
+| **Spaghetti Code** (`spaghetti_code`, `shooter`) | Body only: walks slowly, stops and wobbles (`scale = 1 + 0.06 sin(...)`, visible in `scale`) for 0.42 s before firing a 3-shot fan (`shot_enemy`). | Internal shot cooldown and remaining tell timer. Hit points. |
+| **Flaky Test** (`flaky_test`, `blink`, `drawOver`) | Body + contracting white ring (`drawOver`) during the last 0.35 s before firing (`telegraph_kind = windup`, `telegraph = k ∈ [0, 1]`). Fades (`alpha` drops to `0.08`) and teleports with its faint sprite & shadow moving to the destination. | Exact teleport timer, whether already fired when `left ≥ 0.35 s`, hit points. |
+| **The Monolith** (`monolith`, boss `monolith`, `draw`) | Swaps sprite from `boss_monolith` to `boss_monolith_cracked` in Phase 2; visual height `z = lift + air` above shadow; `telegraph_kind = ring` + progress `k` during stomp ground ring; `telegraph_kind = target` + `(tx, ty)` + progress during `leapPrep`/`leap` target ring; `telegraph_kind = windup` during glowing-eye `volley`/`decompose`. Boss bar in `hud`. Spawns `microservice` minions and `shot_enemy` projectiles. | Last attack chosen, ring offset, remaining volley count, minion spawn cooldown, idle/walk/recover timers. |
 | Projectiles (`Projectile`) | A circle in the side's colour with its radius, or its own sprite. | Damage, remaining range, flags such as homing or piercing (their effect shows only as motion). |
 | Bomb (`Bomb`) | Sprite, blinking; faster in the last 0.6 s. | Exact fuse, damage, blast radius. |
 | Pickups (`Pickup`), all 11 types | Sprite, price tag, the opened chest. | The short delay before a fresh drop can be collected. What a chest holds. |
@@ -163,9 +171,8 @@ Only these may appear. Everything else in the game is behind the gate.
 "Body only" means the enemy's behaviour has no drawing code of its own, so everything it shows is what
 `AI.drawBody` and the shadow draw. The observer verifies this against the loaded game.
 
-Not reviewed, therefore refused for now: 46 further enemy ids (among them Hallucination and Trojan), all 14 bosses,
-pedestals and Terms of Service, familiars, shots with sprites of their own. A full run on floor 1 therefore
-ends as `unreviewed` at the first such room; the floor-1 roster and bosses are Phase 4.
+Not reviewed, therefore refused for now: remaining 43 enemy ids (among them Hallucination and Trojan), 13 further bosses,
+pedestals and Terms of Service, familiars, shots with sprites of their own.
 
 ## The special cases of §3.3
 
