@@ -1,0 +1,7 @@
+{
+  "description": "The single_bug scenario on 1000 fixed floor-1 seeds. Success = room cleared. Seeds start with EVAL-, which training seeds (A-Z, 0-9 only) can never produce.",
+  "scenario": "single_bug",
+  "seed_prefix": "EVAL-SB-",
+  "episodes": 1000,
+  "success": ["room_clear"]
+}
