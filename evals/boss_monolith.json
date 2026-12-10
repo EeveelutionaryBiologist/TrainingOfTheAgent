@@ -1,8 +1,7 @@
 {
-  "description": "The boss_monolith scenario (The Monolith in special_pillars) on 500 fixed floor-1 seeds. Success = boss_kill. Uses obs=none until obs_v3 reviews monolith.",
+  "description": "The boss_monolith scenario (The Monolith in special_pillars) on 500 fixed floor-1 seeds. Success = boss_kill (fair obs_v3).",
   "scenario": "boss_monolith",
   "seed_prefix": "EVAL-BM-",
   "episodes": 500,
-  "success": ["boss_kill"],
-  "obs": "none"
+  "success": ["boss_kill"]
 }

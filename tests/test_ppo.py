@@ -155,7 +155,7 @@ def test_ppo_end_to_end_smoke_and_checkpoint_eval(tmp_path):
         eval_envs=2,
         eval_workers=1,
     )
-    run_dir = train_ppo(ppo_cfg=cfg, model_cfg=ModelConfig.from_vocab(load_obs_vocab("v2")))
+    run_dir = train_ppo(ppo_cfg=cfg, model_cfg=ModelConfig.from_vocab(load_obs_vocab("v3")))
     assert (run_dir / "config.json").is_file()
     metrics = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
     assert len(metrics) >= 2 and "eval" in metrics[-1]

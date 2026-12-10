@@ -240,6 +240,7 @@ def train_ppo(
         workers=cfg.workers,
         frame_skip=cfg.frame_skip,
         probe=True,
+        max_reset_retries=32,
     )
 
     try:
@@ -316,7 +317,7 @@ def train_ppo(
 
         for rel_u in range(1, num_updates + 1):
             update = start_update + rel_u
-            frac = min(1.0, (rel_u - 1) / max(1, num_updates - 1)) if num_updates > 1 else 0.0
+            frac = min(1.0, global_decisions / max(1, cfg.total_decisions))
             cur_lr = cfg.lr + (cfg.lr_end - cfg.lr) * frac if cfg.anneal_lr else cfg.lr
             cur_ent = cfg.ent_coef + (cfg.ent_coef_end - cfg.ent_coef) * frac if cfg.anneal_ent else cfg.ent_coef
             for pg in optimizer.param_groups:

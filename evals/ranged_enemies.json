@@ -1,8 +1,7 @@
 {
-  "description": "The ranged_enemies scenario (Flaky Test + Spaghetti Code on floor 2) on 500 fixed seeds. Uses obs=none until obs_v3 reviews them.",
+  "description": "The ranged_enemies scenario (Flaky Test + Spaghetti Code on floor 2) on 500 fixed seeds (fair obs_v3).",
   "scenario": "ranged_enemies",
   "seed_prefix": "EVAL-RE-",
   "episodes": 500,
-  "success": ["room_clear"],
-  "obs": "none"
+  "success": ["room_clear"]
 }

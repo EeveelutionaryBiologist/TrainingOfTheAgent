@@ -32,7 +32,7 @@ function scenarioTable() {
   const dir = path.dirname(README);
   const rows = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().map((f) => {
     const t = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
-    return [`[\`${f.slice(0, -5)}\`](${f})`, t.kind, t.observation === 'none' ? '`none`' : 'v2', t.description || ''];
+    return [`[\`${f.slice(0, -5)}\`](${f})`, t.kind, t.observation === 'none' ? '`none`' : Observe.ID, t.description || ''];
   });
   return table(['scenario', 'kind', 'observation', 'what it sets up, and the pattern it shows'], rows);
 }
@@ -50,7 +50,9 @@ function ids() {
   const { B, host } = game.createInstance();
   const sim = new Sim.Sim(B, host);
   const reviewed = new Set(Observe.LAYOUT.reviewed.enemies);
+  const reviewedBosses = new Set(Observe.LAYOUT.reviewed.bosses || []);
   const ok = `✓`;
+  const idCol = Observe.ID;
 
   // Which passive items bring a familiar (familiars have no reviewed view yet): give each one in a fresh run
   const familiar = new Set();
@@ -63,7 +65,7 @@ function ids() {
 
   const out = [];
   out.push(`Read from the pinned game ${PINNED.tag} (${game.source.commit.slice(0, 7)}) and observation ${Observe.ID}. ` +
-    `"v2" says whether the content may appear while the fair observation is on (the default): ${ok} = reviewed. ` +
+    `"${idCol}" says whether the content may appear while the fair observation is on (the default): ${ok} = reviewed. ` +
     'Everything else needs `obs="none"` until its view is reviewed (docs/observation-spec.md).');
 
   out.push('\n### Floors (`depth`)\n');
@@ -74,7 +76,7 @@ function ids() {
 
   out.push(`\n### Enemies (\`enemies\`), ${Object.keys(B.ENEMIES).length}\n`);
   const enemies = Object.entries(B.ENEMIES).sort((a, b) => floorKey(a[1]) - floorKey(b[1]) || a[0].localeCompare(b[0]));
-  out.push(table(['id', 'name', 'floors', 'behaviour', 'HP', 'tags', 'v2'],
+  out.push(table(['id', 'name', 'floors', 'behaviour', 'HP', 'tags', idCol],
     enemies.map(([id, d]) => [`\`${id}\``, d.name, floors(d), d.behavior, d.hp, (d.tags || []).join(', '), reviewed.has(id) ? ok : '–'])));
   out.push('\n"floors" is where the game spawns an enemy by itself. "never by itself" marks offspring and parts of other ' +
     'enemies and bosses (a Memory Leak splits into Leaklets, segments of a worm, boss modules); a test room accepts ' +
@@ -82,18 +84,18 @@ function ids() {
 
   out.push(`\n### Bosses (\`boss\`), ${Object.keys(B.BOSSES).length}\n`);
   const bosses = Object.entries(B.BOSSES).sort((a, b) => floorKey(a[1]) - floorKey(b[1]) || a[0].localeCompare(b[0]));
-  out.push(table(['id', 'name', 'floors', 'HP', 'v2'], bosses.map(([id, d]) => [`\`${id}\``, d.name, floors(d), d.hp, '–'])));
+  out.push(table(['id', 'name', 'floors', 'HP', idCol], bosses.map(([id, d]) => [`\`${id}\``, d.name, floors(d), d.hp, reviewedBosses.has(id) ? ok : '–'])));
   out.push('\nA boss room needs a layout tagged `special` (the default `empty` is one).');
 
   const items = Object.entries(B.ITEMS);
   const passive = items.filter(([, d]) => !d.active).sort((a, b) => a[0].localeCompare(b[0]));
   out.push(`\n### Passive items (\`player.items\`), ${passive.length}\n`);
-  out.push(table(['id', 'name', 'tagline', 'found in', 'v2'],
+  out.push(table(['id', 'name', 'tagline', 'found in', idCol],
     passive.map(([id, d]) => [`\`${id}\``, d.name, d.tagline, (d.pools || []).join(', '), familiar.has(id) ? '– (brings a familiar)' : ok])));
 
   const active = items.filter(([, d]) => d.active).sort((a, b) => a[0].localeCompare(b[0]));
   out.push(`\n### Active items (\`player.items\`), ${active.length}\n`);
-  out.push(table(['id', 'name', 'tagline', 'charge', 'found in', 'v2'],
+  out.push(table(['id', 'name', 'tagline', 'charge', 'found in', idCol],
     active.map(([id, d]) => [`\`${id}\``, d.name, d.tagline, d.maxCharge || 0, (d.pools || []).join(', '), ok])));
   out.push('\nThe player holds one active item; listing several keeps the last. A new active item starts fully charged.');
 

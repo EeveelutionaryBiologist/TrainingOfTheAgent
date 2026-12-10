@@ -13,7 +13,7 @@ import pytest
 from bota_harness import REASONS, Player, ReferenceTask, ScenarioError, ScenarioTask, TestRoom
 from conftest import noop, random_actions
 
-SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v2.json").read_text())
+SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v3.json").read_text())
 
 
 def col(env, field, name):
@@ -24,8 +24,9 @@ def test_layout_is_the_frozen_schema_and_shapes_the_space(make_env, endless_task
     env = make_env(3, endless_task, workers=2)
     assert env.obs_layout == SCHEMA
     d = env.describe()["obs"]
-    assert (d["id"], d["version"], d["bytes"]) == ("v2", 2, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
-    assert d["reviewed"]["enemies"] == ["bug", "null_pointer", "memory_leak", "leaklet"]
+    assert (d["id"], d["version"], d["bytes"]) == ("v3", 3, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
+    assert d["reviewed"]["enemies"] == ["bug", "null_pointer", "memory_leak", "leaklet", "flaky_test", "spaghetti_code", "microservice"]
+    assert d["reviewed"]["bosses"] == ["monolith"]
     obs, _ = env.reset(seed=0)
     assert list(obs) == [f["name"] for f in SCHEMA["fields"]]
     for f in SCHEMA["fields"]:
@@ -95,8 +96,13 @@ def test_review_gate_refuses_scenarios_and_ends_episodes(make_env, endless_task)
     for enemies, what in ((("hallucination",), "enemy:hallucination"), (("bug", "trojan"), "enemy:trojan"), (("jira_ticket",), "enemy:jira_ticket")):
         with pytest.raises(ScenarioError, match=f"no reviewed view for: {what}"):
             env.reset(seed=0, options={"scenario": TestRoom(enemies=enemies)})
-    with pytest.raises(ScenarioError, match="enemy:monolith"):
-        env.reset(seed=0, options={"scenario": TestRoom(boss="monolith")})
+    with pytest.raises(ScenarioError, match="enemy:stakeholder"):
+        env.reset(seed=0, options={"scenario": TestRoom(boss="stakeholder")})
+    # Reviewed in v3: ranged enemies and monolith start cleanly under fair observation
+    obs_m, _ = env.reset(seed=0, options={"scenario": TestRoom(boss="monolith", layout="special_pillars")})
+    assert obs_m["enemy_mask"].sum() == 3 and (obs_m["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
+    obs_r, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, enemies=("flaky_test", "spaghetti_code"))})
+    assert (obs_r["enemy_mask"].sum(axis=1) == 2).all()
 
     env.reset(seed=0)
     env.step(noop(3))

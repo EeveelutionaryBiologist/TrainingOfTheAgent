@@ -174,7 +174,7 @@ def make_policy(spec: str, seed: int = 0) -> Policy:
         det = "det" in parts
         core = "mlp" if "mlp" in parts else "gru"
         torch.manual_seed(int(seed))
-        net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v2"), core=core))
+        net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v3"), core=core))
         return TorchPolicy(net, deterministic=det, seed=seed, name=spec)
     if name == "ckpt" and arg:
         from .ppo import load_checkpoint_policy

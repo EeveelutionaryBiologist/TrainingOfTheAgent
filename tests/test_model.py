@@ -34,7 +34,7 @@ def _fake_obs(batch: int = 4, *, empty_entities: bool = False, seed: int = 0) ->
     obs = {
         "player": np.zeros((batch, 29), np.float32),
         "hud": np.zeros((batch, 11), np.float32),
-        "enemies": np.zeros((batch, 32, 15), np.float32),
+        "enemies": np.zeros((batch, 32, 20), np.float32),
         "enemy_mask": np.zeros((batch, 32), np.uint8),
         "shots": np.zeros((batch, 96, 8), np.float32),
         "shot_mask": np.zeros((batch, 96), np.uint8),
@@ -99,7 +99,7 @@ def test_isotropic_ego_geometry():
 
 
 def test_gru_initialization_and_param_counts():
-    cfg = ModelConfig.from_vocab(load_obs_vocab("v2"))
+    cfg = ModelConfig.from_vocab(load_obs_vocab("v3"))
     net = ControlNet(cfg)
     assert net.gru is not None
     h = cfg.d_trunk
@@ -256,7 +256,7 @@ def test_cuda_forward_and_vram_headroom():
 
 def test_torch_policy_evaluates_layout_invariantly():
     torch.manual_seed(0)
-    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v2")))
+    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v3")))
     suite = load_suite("single_bug", episodes=4)
     p_a = TorchPolicy(net, device="cpu", deterministic=False, seed=42, name="untrained_gru")
     p_b = TorchPolicy(net, device="cpu", deterministic=False, seed=42, name="untrained_gru")
@@ -265,3 +265,7 @@ def test_torch_policy_evaluates_layout_invariantly():
     key = lambda r: (r.seed, r.reason, r.decisions, r.play_frames, tuple(sorted(r.events.items())))
     assert [key(r) for r in r_a.results] == [key(r) for r in r_b.results]
     assert r_a.policy["params"] == net.parameter_breakdown()["total"]
+    # Also confirm fair obs_v3 evaluation works on ranged_enemies and boss_monolith
+    for s_name in ("ranged_enemies", "boss_monolith"):
+        ev = evaluate(TorchPolicy(net, device="cpu", seed=0), load_suite(s_name, episodes=2), num_envs=2, workers=1)
+        assert ev.summary["episodes"] == 2 and all(r.reason not in ("fault", "unreviewed") for r in ev.results)

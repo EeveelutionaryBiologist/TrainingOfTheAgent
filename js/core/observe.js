@@ -1,5 +1,5 @@
 /*
- * observe.js — the fair observation, version 2 (REQUIREMENTS §3.3, R7–R9). Spec: docs/observation-spec.md.
+ * observe.js — the fair observation, version 3 (REQUIREMENTS §3.3, R7–R9). Spec: docs/observation-spec.md.
  *
  * HARD RULE: the model never receives state a human player could not see on screen at that moment.
  * This file is therefore an ALLOWLIST. Every value it writes is produced by an explicit extractor that names the
@@ -29,11 +29,11 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const ID = 'v2';
-  const VERSION = 2;
+  const ID = 'v3';
+  const VERSION = 3;
   const FPS = 60;
 
-  // ---- vocabularies (frozen for version 2; index 0 always means "none") -------------------------------------
+  // ---- vocabularies (frozen for version 3; index 0 always means "none") -------------------------------------
   // Entity types are the names of the sprites the game draws, so "type" is what is on screen by construction.
   const SPRITES = [
     'enemy_bug', 'enemy_null_pointer', 'enemy_memory_leak', 'enemy_leaklet',
@@ -41,7 +41,10 @@
     'pickup_heart_half', 'pickup_heart', 'pickup_guardrail', 'pickup_credit', 'pickup_credit5', 'pickup_push',
     'pickup_push2', 'pickup_approval', 'pickup_chest', 'pickup_readme', 'pickup_chest_locked', 'pickup_chest_open',
     'trapdoor', 'pipe',
+    'enemy_flaky_test', 'enemy_spaghetti_code', 'enemy_microservice',
+    'boss_monolith', 'boss_monolith_cracked',
   ];
+  const TELEGRAPH_KINDS = ['windup', 'ring', 'target'];
   const DOOR_KINDS = ['normal', 'boss', 'treasure', 'shop', 'terms', 'secret'];
   const DOOR_DIRS = ['up', 'right', 'down', 'left'];
   const PROP_KINDS = ['crate', 'bush', 'package', 'carton', 'sandcastle'];
@@ -61,16 +64,20 @@
   const TILE_CLASSES = ['floor', 'wall', 'rock', 'block', 'pit', 'spikes', 'door', 'prop', 'cactus'];
   const FACINGS = ['up', 'down', 'left', 'right'];
 
-  // ---- reviewed enemies ---------------------------------------------------------------------------------------
-  // "body" = everything the enemy shows is what AI.drawBody draws (src/entities/enemy.js): its sprite at its
-  // position, flipped when moving left, faded in while spawning, scaled, flashing when hit, with a frost shimmer
-  // when frozen, plus the shadow the renderer puts under it. The review of each is in docs/observation-spec.md.
-  // create() checks against the loaded game that the behaviour still has no drawing hooks of its own.
+  // ---- reviewed enemies & bosses ------------------------------------------------------------------------------
+  // `customDraw`: null = body-only (AI.drawBody + shadow, no custom draw/drawUnder/drawOver hooks);
+  // 'drawOver' = reviewed custom drawOver telegraph (verified by verifyGame).
   const ENEMIES = {
-    bug: { sprite: 'enemy_bug', behavior: 'wander' },
-    null_pointer: { sprite: 'enemy_null_pointer', behavior: 'fly_chase' },
-    memory_leak: { sprite: 'enemy_memory_leak', behavior: 'split' },
-    leaklet: { sprite: 'enemy_leaklet', behavior: 'chase' },
+    bug: { sprite: 'enemy_bug', behavior: 'wander', customDraw: null },
+    null_pointer: { sprite: 'enemy_null_pointer', behavior: 'fly_chase', customDraw: null },
+    memory_leak: { sprite: 'enemy_memory_leak', behavior: 'split', customDraw: null },
+    leaklet: { sprite: 'enemy_leaklet', behavior: 'chase', customDraw: null },
+    flaky_test: { sprite: 'enemy_flaky_test', behavior: 'blink', customDraw: 'drawOver' },
+    spaghetti_code: { sprite: 'enemy_spaghetti_code', behavior: 'shooter', customDraw: null },
+    microservice: { sprite: 'enemy_microservice', behavior: 'chase', customDraw: null },
+  };
+  const REVIEWED_BOSSES = {
+    monolith: { sprite: 'boss_monolith', phase2Sprite: 'boss_monolith_cracked', behavior: 'monolith' },
   };
 
   // ---- layout -------------------------------------------------------------------------------------------------
@@ -86,7 +93,8 @@
     'lock_active', 'lock_pushes', 'lock_fire'];
   const HUD = ['depth', 'clock', 'minimap_visible', 'boss_bar', 'boss_type', 'boss_ratio', 'boss_side_quest',
     'enemies_total', 'shots_total', 'pickups_total', 'items_total'];
-  const ENEMY = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'scale', 'alpha', 'flip', 'flash', 'frozen', 'flying', 'hp_shown', 'hp_ratio'];
+  const ENEMY = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'scale', 'alpha', 'flip', 'flash', 'frozen', 'flying',
+    'hp_shown', 'hp_ratio', 'z', 'telegraph_kind', 'telegraph', 'tx', 'ty'];
   const SHOT = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'urgent'];
   const PICKUP = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'alpha', 'price'];
   const DOOR = ['present', 'kind', 'locked', 'closed', 'crack'];
@@ -125,9 +133,17 @@
     vocab: {
       sprites: SPRITES, door_kinds: DOOR_KINDS, door_dirs: DOOR_DIRS, prop_kinds: PROP_KINDS, active_items: ACTIVE_ITEMS,
       passive_items: PASSIVE_ITEMS, bosses: BOSSES, map_icons: MAP_ICONS, scan_types: SCAN_TYPES, tile_classes: TILE_CLASSES, facings: FACINGS,
+      telegraph_kinds: TELEGRAPH_KINDS,
       map_states: ['none', 'seen', 'visited', 'current'],
     },
-    reviewed: { enemies: Object.keys(ENEMIES), projectiles: ['Projectile', 'Bomb'], pickups: ['Pickup', 'Trapdoor', 'Pipe'], props: PROP_KINDS, familiars: [] },
+    reviewed: {
+      enemies: Object.keys(ENEMIES),
+      bosses: Object.keys(REVIEWED_BOSSES),
+      projectiles: ['Projectile', 'Bomb'],
+      pickups: ['Pickup', 'Trapdoor', 'Pipe'],
+      props: PROP_KINDS,
+      familiars: [],
+    },
     units: 'positions in room pixels (960 x 576, origin top left), velocities in pixels per second, health in half hearts',
   };
 
@@ -136,6 +152,18 @@
   const SPRITE_INDEX = new Map(SPRITES.map((n, i) => [n, i + 1]));
   const PASSIVE_INDEX = new Map(PASSIVE_ITEMS.map((n, i) => [n, i + 1]));
   const ENEMY_VIEW = new Map(Object.keys(ENEMIES).map((id) => [id, { sprite: ENEMIES[id].sprite, type: SPRITES.indexOf(ENEMIES[id].sprite) + 1 }]));
+  const BOSS_VIEW = new Map(Object.keys(REVIEWED_BOSSES).map((id) => {
+    const b = REVIEWED_BOSSES[id];
+    return [id, {
+      sprite: b.sprite,
+      type: SPRITES.indexOf(b.sprite) + 1,
+      phase2Sprite: b.phase2Sprite || null,
+      phase2Type: b.phase2Sprite ? SPRITES.indexOf(b.phase2Sprite) + 1 : 0,
+    }];
+  }));
+  const T_TEL_WINDUP = TELEGRAPH_KINDS.indexOf('windup') + 1;
+  const T_TEL_RING = TELEGRAPH_KINDS.indexOf('ring') + 1;
+  const T_TEL_TARGET = TELEGRAPH_KINDS.indexOf('target') + 1;
   const T_BOMB = SPRITES.indexOf('bomb') + 1, T_SHOT_PLAYER = SPRITES.indexOf('shot_player') + 1, T_SHOT_ENEMY = SPRITES.indexOf('shot_enemy') + 1;
   const T_TRAPDOOR = SPRITES.indexOf('trapdoor') + 1, T_PIPE = SPRITES.indexOf('pipe') + 1, T_CHEST_OPEN = SPRITES.indexOf('pickup_chest_open') + 1;
   const col = (names) => { const o = {}; names.forEach((n, i) => { o[n] = i; }); return o; };
@@ -162,7 +190,21 @@
       if (def.sprite !== want.sprite) problems.push(`enemy "${id}" draws "${def.sprite}", reviewed as "${want.sprite}"`);
       if (def.behavior !== want.behavior) problems.push(`enemy "${id}" has behaviour "${def.behavior}", reviewed as "${want.behavior}"`);
       const beh = B.BEHAVIORS[def.behavior];
-      if (!beh || beh.draw || beh.drawUnder || beh.drawOver) problems.push(`behaviour "${def.behavior}" of "${id}" draws something of its own that was not reviewed`);
+      if (!beh) { problems.push(`behaviour "${def.behavior}" of "${id}" does not exist`); continue; }
+      if (want.customDraw === null) {
+        if (beh.draw || beh.drawUnder || beh.drawOver) problems.push(`behaviour "${def.behavior}" of "${id}" draws something of its own that was not reviewed`);
+      } else if (want.customDraw === 'drawOver') {
+        if (beh.draw || beh.drawUnder || typeof beh.drawOver !== 'function') problems.push(`behaviour "${def.behavior}" of "${id}" draw hooks differ from reviewed drawOver`);
+      }
+    }
+    for (const id of Object.keys(REVIEWED_BOSSES)) {
+      const def = B.BOSSES[id], want = REVIEWED_BOSSES[id];
+      if (!def) { problems.push(`boss "${id}" does not exist`); continue; }
+      if (def.sprite !== want.sprite) problems.push(`boss "${id}" draws "${def.sprite}", reviewed as "${want.sprite}"`);
+      if (def.behavior !== want.behavior) problems.push(`boss "${id}" has behaviour "${def.behavior}", reviewed as "${want.behavior}"`);
+      const beh = B.BOSS_BEHAVIORS[def.behavior];
+      if (!beh || typeof beh.draw !== 'function') problems.push(`boss behaviour "${def.behavior}" of "${id}" missing reviewed draw`);
+      if (want.phase2Sprite && !B.hasSprite(want.phase2Sprite)) problems.push(`boss "${id}" phase-2 sprite "${want.phase2Sprite}" missing`);
     }
     for (const type of Object.keys(B.PICKUP_TYPES)) {
       if (!SPRITES.includes(B.PICKUP_TYPES[type].sprite)) problems.push(`pickup type "${type}" draws "${B.PICKUP_TYPES[type].sprite}", which is not in the vocabulary`);
@@ -382,14 +424,19 @@
         this._minimap(B, f.minimap);
       }
 
-      // ---- enemies (renderer.js drawRoom, enemy.js Enemy.draw / AI.drawBody / drawHpBar) ----
+      // ---- enemies & reviewed bosses (renderer.js drawRoom, enemy.js / boss.js draw) ----
       sortX = p.x; sortY = p.y;
       const showHp = !!(p.flags && p.flags.showHp);
       const enemies = this.lists.enemies; enemies.length = 0;
       for (const e of room.enemies) {
         if (e.dead) continue;
-        const view = ENEMY_VIEW.get(e.id);
-        if (!view || e.isBoss || (e.spriteName && e.spriteName !== view.sprite)) { this._flag(`enemy:${e.id}`); continue; }
+        if (e.isBoss) {
+          const bview = BOSS_VIEW.get(e.id);
+          if (!bview) { this._flag(`enemy:${e.id}`); continue; }
+        } else {
+          const view = ENEMY_VIEW.get(e.id);
+          if (!view || (e.spriteName && e.spriteName !== view.sprite)) { this._flag(`enemy:${e.id}`); continue; }
+        }
         if (e.alpha <= 0 && e.noShadow) continue;   // fully transparent and without a shadow: nothing of it is on screen
         enemies.push(e);
       }
@@ -398,19 +445,56 @@
       for (let n = 0; n < enemies.length && n < CAP.enemies; n++) {
         const e = enemies[n], at = n * ENEMY.length, out = f.enemies;
         f.enemy_mask[n] = 1;
-        out[at + E.type] = ENEMY_VIEW.get(e.id).type;
         this._kin(out, at, e, sameRoom);
         out[at + E.r] = e.r;                                                 // shadow size (drawShadow)
-        out[at + E.scale] = e.scale * (e.sizeMult || 1);
-        const appear = e.spawnDelay > 0 ? 1 - e.spawnDelay / 0.5 : 1;        // fades in while it wakes up
-        out[at + E.alpha] = e.alpha * Math.max(0, Math.min(1, 0.3 + 0.7 * appear));
-        out[at + E.flip] = !e.def.noFlip && e.vx < -5 ? 1 : 0;               // the sprite is mirrored
         out[at + E.flash] = e.flash > 0 ? 1 : 0;
         out[at + E.frozen] = e.frozen > 0 ? 1 : 0;                           // frost shimmer
         out[at + E.flying] = e.flying && !e.noShadow ? 1 : 0;                // shadow drawn lower
-        if (showHp && !e.noHpBar && !e.proxy) {                              // Code Review item: drawHpBar
-          out[at + E.hp_shown] = 1;
-          out[at + E.hp_ratio] = Math.max(0, e.hp / e.maxHp);
+
+        if (e.isBoss) {
+          const bview = BOSS_VIEW.get(e.id);
+          const s = e.state || {};
+          // Monolith (boss.js L452-484): phase 2 swaps sprite to boss_monolith_cracked
+          const isP2 = e.id === 'monolith' && s.phase === 2 && bview.phase2Type > 0;
+          out[at + E.type] = isP2 ? bview.phase2Type : bview.type;
+          out[at + E.scale] = 1;
+          out[at + E.alpha] = e.spawnDelay > 0 ? 0.6 : 1;                    // boss.js L477
+          out[at + E.flip] = 0;
+          if (e.id === 'monolith') {
+            out[at + E.z] = (s.lift || 0) + (s.air || 0);                    // sprite offset above ground baseline
+            if (s.mode === 'stomp') {
+              const dur = Math.max(1e-6, s.dur || 0.75);
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / dur));
+            } else if (s.mode === 'leapPrep' || s.mode === 'leap') {
+              const dur = Math.max(1e-6, s.dur || 0.8);
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = s.mode === 'leapPrep' ? 0.2 : Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / dur));
+              out[at + E.tx] = s.to ? s.to.x : e.x;
+              out[at + E.ty] = s.to ? s.to.y : e.y;
+            } else if (s.mode === 'volley' || s.mode === 'decompose') {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;                     // glowing eyes / "!" / shake
+              out[at + E.telegraph] = 1;
+            }
+          }
+        } else {
+          out[at + E.type] = ENEMY_VIEW.get(e.id).type;
+          out[at + E.scale] = e.scale * (e.sizeMult || 1);
+          const appear = e.spawnDelay > 0 ? 1 - e.spawnDelay / 0.5 : 1;      // fades in while it wakes up
+          out[at + E.alpha] = e.alpha * Math.max(0, Math.min(1, 0.3 + 0.7 * appear));
+          out[at + E.flip] = !e.def.noFlip && e.vx < -5 ? 1 : 0;             // the sprite is mirrored
+          if (showHp && !e.noHpBar && !e.proxy) {                            // Code Review item: drawHpBar (never bosses)
+            out[at + E.hp_shown] = 1;
+            out[at + E.hp_ratio] = Math.max(0, e.hp / e.maxHp);
+          }
+          // Flaky Test (enemy.js L609-625): contracting white circle for 0.35 s before firing
+          if (e.id === 'flaky_test' && e.state && e.state.mode === 'shown' && !e.state.shot) {
+            const left = e.state.t - e.state.shotAt;
+            if (left < 0.35) {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - left / 0.35));
+            }
+          }
         }
       }
 

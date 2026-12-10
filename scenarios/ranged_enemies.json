@@ -1,6 +1,5 @@
 {
-  "description": "A Flaky Test and Spaghetti Code, which shoot back. Pattern: unreviewed enemies; needs obs=\"none\".",
-  "observation": "none",
+  "description": "A Flaky Test and Spaghetti Code on floor 2, which shoot back. Pattern: ranged enemies (reviewed in v3).",
   "kind": "test_room",
   "depth": 2,
   "enemies": [

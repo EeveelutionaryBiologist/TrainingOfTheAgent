@@ -41,6 +41,7 @@ test('every scenario file is valid, described, leaves the seed to the env, and s
   assert.ok(NAMES.includes('single_bug'));
   const fair = createEnv(), bare = createEnv({ observe: 'none' });
   const reviewed = new Set(Observe.LAYOUT.reviewed.enemies);
+  const reviewedBosses = new Set(Observe.LAYOUT.reviewed.bosses || []);
   for (const name of NAMES) {
     const raw = JSON.parse(fs.readFileSync(path.join(DIR, `${name}.json`), 'utf8'));
     assert.equal(typeof raw.description, 'string', `${name}: has a description`);
@@ -53,7 +54,7 @@ test('every scenario file is valid, described, leaves the seed to the env, and s
     // the note must be honest: test rooms without it use reviewed content only, test rooms with it do not
     if (raw.kind === 'test_room') {
       const ids = (raw.enemies || []).map((e) => (typeof e === 'string' ? e : e.id));
-      const unreviewed = raw.boss !== undefined || ids.some((id) => !reviewed.has(id));
+      const unreviewed = (raw.boss !== undefined && !reviewedBosses.has(raw.boss)) || ids.some((id) => !reviewed.has(id));
       assert.equal(needsNone, unreviewed, `${name}: "observation": "none" ${unreviewed ? 'is needed' : 'is not needed'}`);
     }
   }

@@ -1,4 +1,4 @@
-"""Control-Layer RL neural network architecture v1 for Binding of the Agent (`obs_v2`).
+"""Control-Layer RL neural network architecture v1 for Binding of the Agent (`obs_v3`).
 
 Implements the locked room-combat Actor-Critic specified in `docs/LAB_NOTEBOOK.md` (Entry 2):
   1. Inputs: `obs_v2` fair allowlist (excluding `minimap`, which belongs to the future Progression Layer).
@@ -66,7 +66,7 @@ H_ENEMIES_TOT, H_SHOTS_TOT, H_PICKUPS_TOT, H_ITEMS_TOT = 7, 8, 9, 10
 _SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
 
 
-def load_obs_vocab(obs_id: str = "v2") -> dict[str, list[str]]:
+def load_obs_vocab(obs_id: str = "v3") -> dict[str, list[str]]:
     """Load the frozen observation vocabulary from `schema/obs_<id>.json`."""
     path = _SCHEMA_DIR / f"obs_{obs_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -108,8 +108,8 @@ class ModelConfig:
     d_trunk: int = 256
     gru_update_bias: float = 1.0      # PyTorch GRU z-gate bias (+1.0 -> z0 ~= 0.73)
 
-    # Vocabulary sizes (defaults match schema/obs_v2.json; override from `env.obs_vocab` for obs_v3+)
-    num_sprites: int = 21             # excluding index 0 ("none")
+    # Vocabulary sizes (defaults match schema/obs_v3.json; override from `env.obs_vocab` for future versions)
+    num_sprites: int = 26             # excluding index 0 ("none")
     num_tile_classes: int = 9
     num_prop_kinds: int = 5           # excluding 0 ("none")
     num_door_kinds: int = 6           # excluding 0 ("none")
@@ -117,11 +117,12 @@ class ModelConfig:
     num_passive_items: int = 50       # excluding 0 ("none")
     num_bosses: int = 14              # excluding 0 ("none")
     num_facings: int = 4
+    num_telegraph_kinds: int = 3      # excluding 0 ("none"): windup, ring, target
     player_shot_type_id: int = 5      # 1-based index of "shot_player" in vocab.sprites
 
     @classmethod
     def from_vocab(cls, vocab: Mapping[str, Sequence[str]], **overrides: Any) -> ModelConfig:
-        """Build a config sized to a live `env.obs_vocab` dict (auto-adapts to obs_v2 / obs_v3)."""
+        """Build a config sized to a live `env.obs_vocab` dict (auto-adapts across obs versions)."""
         sprites = list(vocab["sprites"])
         kw: dict[str, Any] = {
             "num_sprites": len(sprites),
@@ -132,6 +133,7 @@ class ModelConfig:
             "num_passive_items": len(vocab["passive_items"]),
             "num_bosses": len(vocab["bosses"]),
             "num_facings": len(vocab["facings"]),
+            "num_telegraph_kinds": len(vocab.get("telegraph_kinds", ("windup", "ring", "target"))),
             "player_shot_type_id": sprites.index("shot_player") + 1,
         }
         kw.update(overrides)
@@ -542,9 +544,11 @@ class EntityEncoder(nn.Module):
             )
 
         base = 11 + cfg.d_sprite_emb
-        self.enemy_mlp = _ent_mlp(base + 10)     # 37 -> 64 -> 64
-        self.shot_mlp = _ent_mlp(base + 3)       # 30 -> 64 -> 64 (shared before fair type split)
-        self.pickup_mlp = _ent_mlp(base + 4)     # 31 -> 64 -> 64
+        self.tel_classes = cfg.num_telegraph_kinds + 1
+        # Enemy attrs: 10 body cols + z + telegraph + one-hot(telegraph_kind) + ego target (tdx, tdy, tdist)
+        self.enemy_mlp = _ent_mlp(base + 10 + 2 + self.tel_classes + 3)  # 46 -> 64 -> 64 for v3
+        self.shot_mlp = _ent_mlp(base + 3)                               # 30 -> 64 -> 64 (shared before fair type split)
+        self.pickup_mlp = _ent_mlp(base + 4)                             # 31 -> 64 -> 64
 
         self.self_attn = EntitySelfAttentionBlock(cfg.d_ent, cfg.ent_heads) if cfg.use_self_attn else None
 
@@ -576,11 +580,28 @@ class EntityEncoder(nn.Module):
         s_mask = shot_mask.bool()
         k_mask = pickup_mask.bool()
 
-        # 1. Enemies (B, 32, 15)
+        # 1. Enemies & reviewed bosses (B, 32, 20 in obs_v3; 15 cols padded gracefully if legacy)
         e_type = enemies[:, :, 0].long().clamp(0, self.cfg.num_sprites)
         e_geo = _ego_geometry(
             enemies[:, :, 1], enemies[:, :, 2], enemies[:, :, 3], enemies[:, :, 4], enemies[:, :, 6], player_kin
         )
+        if enemies.shape[-1] >= 20:
+            e_z = enemies[:, :, 15] / 140.0
+            e_tel_kind = enemies[:, :, 16].long().clamp(0, self.tel_classes - 1)
+            e_tel = enemies[:, :, 17]
+            is_target = (e_tel_kind == 3).to(enemies.dtype)
+            tdx_px = enemies[:, :, 18] - player_kin[:, 0:1]
+            tdy_px = enemies[:, :, 19] - player_kin[:, 1:2]
+            tdist_px = torch.sqrt(tdx_px * tdx_px + tdy_px * tdy_px + 1e-6)
+            tdx = (tdx_px / ISO_PX_SCALE) * is_target
+            tdy = (tdy_px / ISO_PX_SCALE) * is_target
+            tdist = (tdist_px / ISO_PX_SCALE) * is_target
+        else:
+            z0 = enemies.new_zeros(enemies.shape[:2])
+            e_z = e_tel = tdx = tdy = tdist = z0
+            e_tel_kind = enemies.new_zeros(enemies.shape[:2], dtype=torch.long)
+
+        e_tel_oh = F.one_hot(e_tel_kind, num_classes=self.tel_classes).to(enemies.dtype)
         e_attr = torch.stack([
             enemies[:, :, 5],             # fresh
             enemies[:, :, 6] / 64.0,      # r
@@ -592,8 +613,11 @@ class EntityEncoder(nn.Module):
             enemies[:, :, 12],            # flying
             enemies[:, :, 13],            # hp_shown
             enemies[:, :, 14],            # hp_ratio
+            e_z,                          # visual height above ground / shadow
+            e_tel,                        # visual telegraph progress [0, 1]
+            tdx, tdy, tdist,              # isotropic ego-centric target ring offset (0 unless target)
         ], dim=-1)
-        e_tok = self.enemy_mlp(torch.cat([e_geo, self.sprite_emb(e_type), e_attr], dim=-1))
+        e_tok = self.enemy_mlp(torch.cat([e_geo, self.sprite_emb(e_type), e_attr, e_tel_oh], dim=-1))
 
         # 2. Shots & Bombs (B, 96, 8)
         s_type = shots[:, :, 0].long().clamp(0, self.cfg.num_sprites)

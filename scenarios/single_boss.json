@@ -1,5 +1,6 @@
 {
-  "description": "One enemy in an empty room on floor 6. Ends when the room is cleared, on death, or after 60 s of play.",
+  "description": "One Dangling Pointer in an empty room on floor 6; needs obs=\"none\". Ends when the room is cleared, on death, or after 60 s of play.",
+  "observation": "none",
   "kind": "test_room",
   "depth": 6,
   "layout": "empty",
