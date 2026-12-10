@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from bota_agent import (NullPolicy, StickyRandomPolicy, UniformRandomPolicy, evaluate, load_suite, make_policy,
-                        wilson, write_run)
+from bota_agent import (NullPolicy, StickyRandomPolicy, UniformRandomPolicy, evaluate, list_suites, load_suite,
+                        make_policy, wilson, write_run)
 from bota_harness import ACTION_NVEC
 from bota_harness.replay import verify
 
@@ -136,3 +136,14 @@ def test_cli_eval(tmp_path):
         assert x["summary"]["episodes"] == 4 and run_dir.is_relative_to(tmp_path)
         assert (run_dir / "summary.json").is_file() and (run_dir / "episodes.jsonl").is_file()
         assert len(list((run_dir / "recordings").glob("*.json"))) == 1
+
+
+def test_all_eval_suites_load_and_step():
+    names = list_suites()
+    assert {"single_bug", "bug_swarm", "mixed_room", "custom_arena", "ranged_enemies", "boss_monolith"} <= set(names)
+    for name in names:
+        suite = load_suite(name, episodes=2)
+        run = evaluate(UniformRandomPolicy(seed=0), suite, num_envs=2, workers=1)
+        assert run.summary["episodes"] == 2 and all(r.reason != "fault" for r in run.results)
+        assert run.summary["seconds_played"] is not None
+        assert "damage_dealt" in run.summary["per_episode_mean"]

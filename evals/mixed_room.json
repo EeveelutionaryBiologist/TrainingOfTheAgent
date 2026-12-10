@@ -1,0 +1,7 @@
+{
+  "description": "The mixed_room scenario (Memory Leak, 2 Null Pointers, Bug between pillars) on 500 fixed floor-1 seeds. Success = room cleared.",
+  "scenario": "mixed_room",
+  "seed_prefix": "EVAL-MR-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}

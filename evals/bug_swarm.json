@@ -1,0 +1,7 @@
+{
+  "description": "The bug_swarm scenario (5 Bugs around 4 rocks) on 500 fixed floor-1 seeds. Success = room cleared.",
+  "scenario": "bug_swarm",
+  "seed_prefix": "EVAL-BS-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}

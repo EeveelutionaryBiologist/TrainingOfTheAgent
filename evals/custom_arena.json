@@ -1,0 +1,7 @@
+{
+  "description": "The custom_arena scenario (2 Bugs, 2 Null Pointers with pits, spikes, and rocks) on 500 fixed floor-1 seeds. Success = room cleared.",
+  "scenario": "custom_arena",
+  "seed_prefix": "EVAL-CA-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}
