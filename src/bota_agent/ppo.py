@@ -133,6 +133,12 @@ def save_checkpoint(
     env_describe: dict[str, Any],
     extra: dict[str, Any] | None = None,
 ) -> Path:
+    """Save a full resumable training checkpoint under git-ignored `runs/`.
+
+    Note: For relevant milestones (e.g. Goal 0c+), also export and commit a compact weights-only dump
+    (same dict without `optimizer_state`, ~3.2 MB at ~800k params) under `checkpoints/` — `load_checkpoint_policy()`
+    loads those directly without needing optimizer state.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "format": 1,

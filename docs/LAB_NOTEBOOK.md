@@ -283,6 +283,13 @@ flowchart TD
 2. **Generous data retention:**
    - Disk space is abundant; err on the side of saving **more** rather than less: full `episodes.jsonl`, `summary.json`,
      generous replay recordings (`--record 20` on eval runs), frequent checkpoints, and detailed per-update PPO telemetry.
+3. **Commit milestone model weights to git (`checkpoints/`):**
+   - Full training artifacts in `runs/` stay git-ignored (frequent checkpoints with Adam state, logs, replays).
+   - Whenever a relevant milestone is reached (e.g., Goal 0c, major curriculum/architecture steps, Goal 1+), save a
+     compact **weights-only** dump (omitting `optimizer_state`, ~3.2 MB at ~800k params; keeps `model_state`, `model_cfg`,
+     `reward_cfg`, `update`, `global_decisions`, `env_describe`) under tracked `checkpoints/` (e.g.
+     `checkpoints/<milestone>_obs_v<N>.pt`) and commit it so policies travel cleanly across machines for eval, replays,
+     or comparison — even if a later obs bump eventually supersedes them.
 
 ### Sampling & Curriculum Strategy (Agreed)
 
@@ -557,6 +564,10 @@ The Monolith boss fight run under strict §3.3 rules:
 
 Next step: define a Goal 0c task mixture (adding `ranged_enemies` + `boss_monolith` while keeping ~30% rehearsal on
 `goal0_mix`), run the `untrained:gru` `obs_v3` baseline on `ranged_enemies` & `boss_monolith`, and train!
+
+> **Checkpoint note (2026-12-11):** `goal0_mix_v1` weights (`obs_v2`, git-ignored under `runs/`) were not committed and
+> are superseded by `obs_v3`. Going forward (starting with Goal 0c), export and commit a compact weights-only milestone
+> dump (~3.2 MB, without `optimizer_state`) under `checkpoints/` per Entry 3 Policy #3.
 
 
 
