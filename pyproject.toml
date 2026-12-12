@@ -8,7 +8,9 @@ license = "LicenseRef-Proprietary"
 dependencies = [
     "gymnasium>=1.1",
     "numpy>=2.0",
+    "pyyaml>=6.0.4",
     "torch>=2.15.0",
+    "tqdm>=4.70.1",
 ]
 
 [project.scripts]
