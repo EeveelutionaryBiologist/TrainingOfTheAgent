@@ -308,3 +308,89 @@ def test_repo_goal0c_yaml_loads_cleanly():
     assert model_cfg.core == "gru"
     assert rew_cfg.gamma == ppo_cfg.gamma == 0.996
     assert model_explicit
+
+    cfg_v2 = Path(__file__).resolve().parents[1] / "configs" / "goal0c_v2.yaml"
+    ppo_v2, _, rew_v2, model_explicit_v2 = build_train_configs(config_path=cfg_v2)
+    assert rew_v2.version == 2 and rew_v2.boss_hp_potential == 4.0
+    assert ppo_v2.init_weights == "runs/train/goal0c_mix_v1/checkpoints/latest.pt"
+    assert not model_explicit_v2
+
+    cfg_v3 = Path(__file__).resolve().parents[1] / "configs" / "goal0c_v3.yaml"
+    ppo_v3, _, rew_v3, model_explicit_v3 = build_train_configs(config_path=cfg_v3)
+    assert rew_v3.version == 3 and rew_v3.boss_hp_potential == 4.0 and rew_v3.timeout_penalty == 3.0
+    assert ppo_v3.task_kwargs.get("boss_scaffold_dps") is True
+    assert ppo_v3.init_weights == "checkpoints/goal0c_v2_obs_v3.pt"
+    assert not model_explicit_v3
+
+
+def test_timeout_penalty_and_dps_scaffolding_obs_v3():
+    rc = RewardConfig(version=3, gamma=0.996, hp_potential=1.0, boss_hp_potential=4.0, timeout_penalty=3.0)
+    task = BaseCombatTask(rc)
+    task.on_reset(np.array([[360.0, 6.0, 6.0]], np.float32), PROBE_NAMES)
+    r_to = float(task.reward(_step(enemy_hp=360.0, reason="time_limit"))[0])
+    assert np.isclose(r_to, -(rc.timeout_penalty + rc.time_penalty), atol=1e-5)
+
+    # Verify Bucket 4 DPS items run cleanly under fair obs_v3 with zero unreviewed/faults
+    dps_task = Goal0cMixTask(
+        reward_cfg=rc,
+        weights=(0.0, 0.0, 0.0, 0.0, 1.0),
+        boss_scaffold_dps=True,
+    )
+    unrev_id = REASONS.index("unreviewed")
+    fault_id = REASONS.index("fault")
+    env = BotaVecEnv(num_envs=4, task=dps_task, workers=1, probe=True, max_reset_retries=32)
+    try:
+        obs, info = env.reset(seed=321)
+        dps_task.on_reset(info["probe"], env.probe_names)
+        for _ in range(15):
+            obs, rew, term, trunc, info = env.step(env.action_space.sample())
+            assert np.isfinite(rew).all()
+            assert not (info["reason"] == unrev_id).any()
+            assert not (info["reason"] == fault_id).any()
+    finally:
+        env.close()
+
+
+def test_boss_hp_potential_latches_on_reset_and_stays_farming_proof():
+    rc = RewardConfig(version=2, gamma=0.996, hp_potential=1.0, boss_hp_potential=4.0, time_penalty=0.0)
+    task = BaseCombatTask(rc)
+    pnames = ("enemy_hp", "health", "max_health", "boss_hp_max")
+
+    # Env 0 = boss (360 HP), Env 1 = normal room (10 HP)
+    task.on_reset(np.array([[360.0, 6.0, 6.0, 360.0], [10.0, 6.0, 6.0, 0.0]], np.float32), pnames)
+
+    def _two(hp0, hp1, bmax0, bmax1, reason0="", reason1="", reset0=False, reset1=False):
+        r0 = REASONS.index(reason0) if reason0 else 0
+        r1 = REASONS.index(reason1) if reason1 else 0
+        ev = Columns(np.zeros((2, 3), np.float32), EVENT_NAMES)
+        pr = Columns(np.array([[hp0, 6.0, 6.0, bmax0], [hp1, 6.0, 6.0, bmax1]], np.float32), pnames)
+        return StepData(
+            events=ev,
+            probe=pr,
+            terminated=np.array([bool(reason0), bool(reason1)]),
+            truncated=np.array([False, False]),
+            reason=np.array([r0, r1], np.uint8),
+            reset=np.array([reset0, reset1]),
+        )
+
+    # 50% damage on both: boss gets 4x the shaping of normal room
+    r_half = task.reward(_two(180.0, 5.0, 360.0, 0.0))
+    assert np.isclose(r_half[0], 4.0 * r_half[1], atol=1e-5)
+
+    # Spawner cycle on boss (+7 HP microservice, then killed back to 180):
+    # r_spawn + gamma * r_kill_m == (gamma^2 - 1) * phi_0 < 0 (exact Ng et al. anti-farming identity)
+    r_spawn = float(task.reward(_two(187.0, 5.0, 360.0, 0.0))[0])
+    r_kill_m = float(task.reward(_two(180.0, 5.0, 360.0, 0.0))[0])
+    disc_cycle = r_spawn + rc.gamma * r_kill_m
+    assert abs(disc_cycle - (rc.gamma ** 2 - 1.0) * 2.0) < 1e-5
+    assert disc_cycle <= 0.0
+
+    # Boss death frame: boss_hp_max drops to 0, latched scale MUST stay 4.0 (not collapse to 1.0!)
+    r_fin = task.reward(_two(0.0, 0.0, 0.0, 0.0, reason0="boss_kill", reason1="room_clear"))
+    assert r_fin[0] > r_fin[1] + 1.0  # boss gets the remaining ~2.0 potential vs ~0.5 for normal room
+
+    # Autoreset swaps roles: env 0 becomes normal room (scale 1.0), env 1 becomes boss (scale 4.0)
+    r_rst = task.reward(_two(10.0, 360.0, 0.0, 360.0, reset0=True, reset1=True))
+    assert np.all(r_rst == 0.0)
+    r_next = task.reward(_two(5.0, 180.0, 0.0, 360.0))
+    assert np.isclose(r_next[1], 4.0 * r_next[0], atol=1e-5)

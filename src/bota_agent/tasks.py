@@ -53,14 +53,16 @@ class RewardConfig:
     """Versioned Goal 0 reward parameters (recorded with every training run and checkpoint)."""
 
     version: int = 1
-    gamma: float = 0.996              # must match PPO gamma for exact potential-based invariance
-    hp_potential: float = 1.0         # total normalized HP shaping across a full room
-    kill_bonus: float = 0.0           # 0.0 prevents spawner farming
-    clear_bonus: float = 3.0          # terminal win bonus on room_clear / boss_kill
-    clean_hp_bonus: float = 1.2       # scaled by clamp(health / max_health, 0, 1) on win (= +0.2/half-heart at 6 HP)
-    damage_taken_penalty: float = 0.4 # per half-heart lost
-    death_penalty: float = 4.0        # flat death penalty
-    time_penalty: float = 0.001       # per decision (~-0.9 over a 60 s timeout)
+    gamma: float = 0.996                  # must match PPO gamma for exact potential-based invariance
+    hp_potential: float = 1.0             # total normalized HP shaping across a normal room
+    boss_hp_potential: float | None = None  # optional override for boss rooms (probe.boss_hp_max > 0); None = hp_potential
+    kill_bonus: float = 0.0               # 0.0 prevents spawner farming
+    clear_bonus: float = 3.0              # terminal win bonus on room_clear / boss_kill
+    clean_hp_bonus: float = 1.2           # scaled by clamp(health / max_health, 0, 1) on win (= +0.2/half-heart at 6 HP)
+    damage_taken_penalty: float = 0.4     # per half-heart lost
+    death_penalty: float = 4.0            # flat death penalty
+    timeout_penalty: float = 0.0          # optional terminal penalty on time_limit (0.0 = truncated bootstrap)
+    time_penalty: float = 0.001           # per decision (~-0.9 over a 60 s timeout)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -78,48 +80,69 @@ class BaseCombatTask(Task):
         self.version = self.reward_cfg.version
         self._init_hp: np.ndarray | None = None
         self._prev_phi: np.ndarray | None = None
+        self._pot_scale: np.ndarray | None = None
 
     def _ensure_buffers(self, n: int) -> None:
         if self._init_hp is None or len(self._init_hp) != n:
             self._init_hp = np.ones(n, dtype=np.float64)
             self._prev_phi = np.zeros(n, dtype=np.float64)
+            self._pot_scale = np.full(n, float(self.reward_cfg.hp_potential), dtype=np.float64)
+
+    def _scale_for_boss_max(self, boss_hp_max: np.ndarray | None, n: int) -> np.ndarray:
+        rc = self.reward_cfg
+        base = float(rc.hp_potential)
+        if rc.boss_hp_potential is None or boss_hp_max is None:
+            return np.full(n, base, dtype=np.float64)
+        return np.where(boss_hp_max > 0.0, float(rc.boss_hp_potential), base)
 
     def on_reset(self, probe: np.ndarray, probe_names: Sequence[str], mask: np.ndarray | None = None) -> None:
-        """Record initial room enemy HP right after `env.reset()` so step-1 potential starts at exact 0."""
-        idx_hp = list(probe_names).index("enemy_hp")
+        """Record initial room enemy HP (and boss potential scale) right after `env.reset()`."""
+        names = list(probe_names)
+        idx_hp = names.index("enemy_hp")
+        idx_boss = names.index("boss_hp_max") if "boss_hp_max" in names else None
         n = len(probe)
         self._ensure_buffers(n)
-        assert self._init_hp is not None and self._prev_phi is not None
+        assert self._init_hp is not None and self._prev_phi is not None and self._pot_scale is not None
         m = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
         self._init_hp[m] = np.maximum(probe[m, idx_hp].astype(np.float64), 1.0)
         self._prev_phi[m] = 0.0
+        boss_col = probe[m, idx_boss].astype(np.float64) if idx_boss is not None else None
+        self._pot_scale[m] = self._scale_for_boss_max(boss_col, int(m.sum()))
 
     def reward(self, step: StepData) -> np.ndarray:
         assert step.probe is not None, "BaseCombatTask requires probe=True (needs_probe=True)"
         rc = self.reward_cfg
         enemy_hp = step.probe.enemy_hp.astype(np.float64)
+        try:
+            boss_hp_max: np.ndarray | None = step.probe.boss_hp_max.astype(np.float64)
+        except AttributeError:
+            boss_hp_max = None
         n = len(enemy_hp)
         first_call = self._init_hp is None or len(self._init_hp) != n
         self._ensure_buffers(n)
-        assert self._init_hp is not None and self._prev_phi is not None
+        assert self._init_hp is not None and self._prev_phi is not None and self._pot_scale is not None
 
         if first_call:
             # Fallback if caller stepped without calling on_reset(): reconstruct initial HP from step 0.
             self._init_hp[:] = np.maximum(enemy_hp + step.events.damage_dealt.astype(np.float64), 1.0)
             self._prev_phi[:] = 0.0
+            self._pot_scale[:] = self._scale_for_boss_max(boss_hp_max, n)
 
         # Environments that just autoreset on this step start a fresh episode with reward 0.
         reset = step.reset
         if reset.any():
             self._init_hp[reset] = np.maximum(enemy_hp[reset], 1.0)
             self._prev_phi[reset] = 0.0
+            b_reset = boss_hp_max[reset] if boss_hp_max is not None else None
+            self._pot_scale[reset] = self._scale_for_boss_max(b_reset, int(reset.sum()))
 
-        # Active (non-reset) transitions: shifted potential Phi(s) = k * (1 - enemy_hp / init_hp).
-        curr_phi = rc.hp_potential * (1.0 - enemy_hp / self._init_hp)
+        # Active (non-reset) transitions: shifted potential Phi(s) = scale * (1 - enemy_hp / init_hp).
+        curr_phi = self._pot_scale * (1.0 - enemy_hp / self._init_hp)
         r_shape = rc.gamma * curr_phi - self._prev_phi
 
         wins = step.ended("room_clear") | step.ended("boss_kill")
         deaths = step.ended("death")
+        timeouts = step.ended("time_limit")
 
         hp = step.probe.health.astype(np.float64)
         max_hp = np.maximum(step.probe.max_health.astype(np.float64), 1.0)
@@ -132,6 +155,7 @@ class BaseCombatTask(Task):
             - rc.time_penalty
             + np.where(wins, rc.clear_bonus + rc.clean_hp_bonus * hp_frac, 0.0)
             - np.where(deaths, rc.death_penalty, 0.0)
+            - np.where(timeouts, rc.timeout_penalty, 0.0)
         )
 
         # Update stored potential for active envs; zero reward for reset envs (and fault steps).
@@ -289,6 +313,7 @@ class Goal0cMixTask(BaseCombatTask):
         max_play_frames: int = 3600,
         boss_max_play_frames: int = 7200,
         randomize_door: bool = True,
+        boss_scaffold_dps: bool = False,
     ):
         super().__init__(reward_cfg)
         w = np.asarray(weights, dtype=np.float64)
@@ -298,6 +323,7 @@ class Goal0cMixTask(BaseCombatTask):
         self.max_play_frames = int(max_play_frames)
         self.boss_max_play_frames = int(boss_max_play_frames)
         self.randomize_door = bool(randomize_door)
+        self.boss_scaffold_dps = bool(boss_scaffold_dps)
         self._rehearsal = Goal0MixTask(
             reward_cfg=self.reward_cfg,
             weights=rehearsal_weights,
@@ -391,15 +417,24 @@ class Goal0cMixTask(BaseCombatTask):
                 max_play_frames=self.boss_max_play_frames,
             )
 
-        # Bucket 4: Endurance / Phase-2 scaffolding (extra hearts/guardrails & varied Force Pushes)
+        # Bucket 4: Endurance / Phase-2 scaffolding (extra hearts/guardrails, varied pushes, optional Floor-1 DPS items)
         profile = int(rng.integers(0, 3))
         pushes = int(rng.choice([0, 1, 2], p=[0.20, 0.60, 0.20]))
+        dps_items: tuple[str, ...] = ()
+        if self.boss_scaffold_dps:
+            dps_pool = (
+                ("stack_overflow",),
+                ("prompt_caching",),
+                ("stack_overflow", "mech_keyboard"),
+                ("stack_overflow", "prompt_caching"),
+            )
+            dps_items = dps_pool[int(rng.integers(0, len(dps_pool)))]
         if profile == 0:
-            player = Player(health=6, max_health=6, guardrails=4, pushes=pushes)
+            player = Player(items=dps_items, health=6, max_health=6, guardrails=4, pushes=pushes)
         elif profile == 1:
-            player = Player(health=8, max_health=8, guardrails=2, pushes=pushes)
+            player = Player(items=dps_items, health=8, max_health=8, guardrails=2, pushes=pushes)
         else:
-            player = Player(health=10, max_health=10, pushes=pushes)
+            player = Player(items=dps_items, health=10, max_health=10, pushes=pushes)
         return TestRoom(
             depth=1,
             boss="monolith",
@@ -415,6 +450,7 @@ class Goal0cMixTask(BaseCombatTask):
         out["weights"] = list(self.weights)
         out["rehearsal_weights"] = list(self._rehearsal.weights)
         out["randomize_door"] = self.randomize_door
+        out["boss_scaffold_dps"] = self.boss_scaffold_dps
         out["max_play_frames"] = self.max_play_frames
         out["boss_max_play_frames"] = self.boss_max_play_frames
         return out

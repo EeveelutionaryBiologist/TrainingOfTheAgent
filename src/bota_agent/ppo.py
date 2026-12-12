@@ -407,15 +407,16 @@ def train_ppo(
                 rewards_buf[t] = rew
                 valids_buf[t] = valid
 
-                # Truncation bootstrapping on time_limit (true final obs is in `next_obs` under NEXT_STEP autoreset)
-                trunc_boot = valid & trunc & (info["reason"] == TIME_LIMIT_REASON_ID)
-                if trunc_boot.any():
-                    b_idx = np.flatnonzero(trunc_boot)
-                    b_obs = obs_to_torch(_slice_obs_np(next_obs, b_idx), device, include_items=m_cfg.use_items)
-                    b_h = next_h[:, b_idx] if next_h is not None else None
-                    with torch.no_grad():
-                        _, b_val, _ = net.forward_step(b_obs, b_h)
-                    rewards_buf[t, b_idx] += cfg.gamma * b_val.cpu().numpy()
+                # Truncation bootstrapping on time_limit (only when timeout is not penalized as a terminal failure)
+                if r_cfg.timeout_penalty == 0.0:
+                    trunc_boot = valid & trunc & (info["reason"] == TIME_LIMIT_REASON_ID)
+                    if trunc_boot.any():
+                        b_idx = np.flatnonzero(trunc_boot)
+                        b_obs = obs_to_torch(_slice_obs_np(next_obs, b_idx), device, include_items=m_cfg.use_items)
+                        b_h = next_h[:, b_idx] if next_h is not None else None
+                        with torch.no_grad():
+                            _, b_val, _ = net.forward_step(b_obs, b_h)
+                        rewards_buf[t, b_idx] += cfg.gamma * b_val.cpu().numpy()
 
                 dones_buf[t] = valid & (term | trunc)
 

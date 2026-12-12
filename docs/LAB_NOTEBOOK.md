@@ -657,3 +657,172 @@ Added 5-bucket `goal0c_mix` task (`weights = 0.30 / 0.25 / 0.25 / 0.14 / 0.06`, 
 - ~~**Minimal YAML-driven trainer CLI:**~~ Done (`src/bota_agent/config.py`, `bota-agent train --config <yaml> --init <ckpt.pt>`, starter `configs/goal0c_mix.yaml`).
 - **Known behavior to revisit:** Corner-sticking on rocks/blocks/pillars (Entry 7) — keep in mind for replay review and potential `GridEncoder` improvements in a follow-up round.
 
+---
+
+## Entry 9 — 2026-12-12: Goal 0c v2 (`goal0c_mix_v2`) — Non-Boss Mastery (98.4–100%) & The Phase-2 Cliff Discovery
+
+### Setup (`configs/goal0c_v2.yaml`)
+
+- **Warm-start (`--init`):** Loaded weights from `runs/train/goal0c_mix_v1/checkpoints/latest.pt` with a fresh Adam
+  optimizer and schedule (`lr: 2e-4 → 3e-5`, `ent: 0.012 → 0.004`, `4,000,000` decisions / 280 updates).
+- **Reward v2 (`boss_hp_potential = 4.0`):** Latched per-env potential scale on reset/autoreset from `probe.boss_hp_max > 0`
+  (stays strictly Ng et al. potential-based and farming-proof against Phase-2 `microservice` spawns).
+- **Curriculum weights:** `[0.25, 0.25, 0.20, 0.22, 0.08]` (25% `goal0_mix` rehearsal, 45% ranged/hybrid, 30% Monolith).
+- **Runtime:** **18m 47s** total (including 7 multi-suite evals), ~6.5k dec/s, 0 faults.
+- **Milestone checkpoint & reproducible curriculum recipe:**
+  - Exported weights-only milestone dump to **`checkpoints/goal0c_v2_obs_v3.pt`** (3.11 MB, `u0280` = best; 98.4–100.0%
+    across all 5 non-boss rooms, 94.2% 2-min Monolith survival).
+  - Exact two-stage curriculum recipe preserved in **`configs/goal0c_mix.yaml`** (4M dec from scratch, `Reward v1`) →
+    **`configs/goal0c_v2.yaml`** (4M dec warm-start, `Reward v2`, `boss_hp_potential=4.0`) so it can be replayed cleanly
+    when the Control Layer input layer expands later for the two-layer Progression-Layer command interface (`goal_dim > 0`).
+
+### Final 500-Seed Results (`u0280`, Stochastic)
+
+| Suite | Untrained | `v1` (`u0280`) | **`v2` (`u0280`) Win % (95% CI)** | Death % | Timeout % | Med Win | Dmg In | Dmg Out | Hit % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `single_bug` | 72.3% | 100.0% | **100.0%** [99.2–100.0] | 0.0% | 0.0% | **3.29 s** | **0.37** | 12.1 | 30.8% |
+| `bug_swarm` | 16.4% | 98.0% | **100.0%** [99.2–100.0] | 0.0% | 0.0% | **13.19 s** | **1.52** | 60.5 | 39.7% |
+| `custom_arena` | 10.2% | 93.4% | **98.4%** [96.9–99.2] | 1.2% | 0.4% | **12.36 s** | **2.14** | 42.0 | 27.0% |
+| `mixed_room` | 1.4% | 97.2% | **99.8%** [98.9–100.0] | 0.2% | 0.0% | **12.32 s** | **1.41** | 64.9 | 44.3% |
+| `ranged_enemies` | 0.4% | 75.0% | **99.0%** [97.7–99.6] | **0.8%** | **0.2%** | **13.40 s** | **1.63** | 34.0 | 22.1% |
+| `boss_monolith` | 0.0% | 0.0% | 0.0% [0.0–0.8] | **5.8%** | **94.2%** | — | **2.54** | 143.1 | 12.3% |
+
+### Major Scientific Discovery: The "Phase-2 Cliff" Local Optimum on The Monolith
+
+Inspecting `boss_monolith` damage histograms across `u0040 → u0280` revealed a textbook deceptive local optimum:
+
+| Update | Die % | Timeout % | Mean Dmg Out | Max Dmg Out | Reached Phase 2 (`≥180`) | Dmg Histogram `[0-60, 60-120, 120-160, 160-180, 180-220, 220-280, 280-360, 360+]` |
+|---|---:|---:|---:|---:|---:|---|
+| `u0040` (n=100) | 86.0% | 14.0% | 112.9 | 219.0 | 6% | `[13, 41, 35, 5, 6, 0, 0, 0]` |
+| **`u0080` (n=100)** | **55.0%** | **45.0%** | **195.1** | **321.0** | **57%** | `[0, 9, 21, 13, 22, 28, 7, 0]` |
+| `u0120` (n=100) | 20.0% | 80.0% | 124.2 | 205.0 | 4% | `[2, 43, 40, 11, 4, 0, 0, 0]` |
+| `u0200` (n=100) | 40.0% | 60.0% | 143.1 | 273.5 | 11% | `[2, 22, 51, 14, 5, 6, 0, 0]` |
+| **`u0280` (n=500)** | **5.8%** | **94.2%** | **143.1** | **254.0** | **6.8%** | `[0, 104, 278, 84, 30, 4, 0, 0]` |
+
+- **What happened:** `boss_hp_potential = 4.0` *did* immediately push the policy into Phase 2 at `u0080` (**57%** crossed
+  180 HP, **7%** reached **280–321 / 360 HP**, killing `1.74` microservices/ep!).
+- **Why it retreated:** Because it hadn't yet mastered Phase 2 (1.5× speed, double stomps, `microservice` spawns) and never
+  quite got its first 360 HP kill (`max = 321`), crossing 180 HP spiked deaths (`55%`, `-6.4` total return), whereas
+  **stopping just short of 180 HP** let it survive 120 s safely (`94.2%` survival, `5.8%` death, `p90 = 173.5` HP) while
+  `time_limit` truncation bootstrapping treated timeout as a zero-penalty continuing state!
+- **Result:** PPO rationally discovered the **"Don't Wake Phase 2" cheese** — harvest ~145–175 HP of safe Phase-1
+  potential, then camp behind cover until the 120 s timer expires.
+
+### Planned Fix for Goal 0c v3 (Breaking the Phase-2 Cliff)
+
+1. **Remove the free timeout haven (`timeout_penalty`, e.g. `-3.0` + no optimistic bootstrap when `timeout_penalty > 0`):**
+   - Keeps death (`-6.4`) strictly worse than timeout (`~-4.8`) so the agent never suicides, while making stalling to 120 s
+     far worse than attempting Phase 2 and winning (`+5.6..+8.2`).
+2. **Fair Floor-1 Treasure Room DPS scaffolding in Bucket 4:**
+   - Give Bucket 4 Monolith episodes (`~10%`) a fair floor-1 DPS item (e.g., `stack_overflow` or `mech_keyboard`, whose
+     stat changes are already visible in `obs_v3`'s HUD `damage`/`fire_rate` block and realistic for Goal 1 runs!) so the
+     agent immediately punches through 180 → 360 HP, experiences real `boss_kill` rewards and Phase-2 combat, and transfers
+     that aggression back to standard un-itemed `boss_monolith`.
+
+---
+
+## Entry 10 — 2026-12-12: Goal 0c Achieved (`goal0c_mix_v3`) — The Monolith Falls (66.2%) + 99.2–100% Across All 5 Room Suites!
+
+### Setup (`configs/goal0c_v3.yaml`)
+
+- **Warm-start (`--init`):** `checkpoints/goal0c_v2_obs_v3.pt` (fresh Adam, `lr: 2e-4 → 3e-5`, `ent: 0.012 → 0.004`,
+  `4,000,000` decisions / 280 updates).
+- **Reward v3:** `boss_hp_potential = 4.0` + **`timeout_penalty = 3.0`** (disabling optimistic `time_limit` truncation
+  bootstrapping when `timeout_penalty > 0` so 120 s stalling is no longer a safe haven).
+- **Curriculum (`weights = [0.22, 0.22, 0.18, 0.26, 0.12]`, `boss_scaffold_dps: true`):**
+  22% `goal0_mix` rehearsal, 40% ranged/hybrid, 26% standard un-itemed Monolith, 12% Monolith endurance + Floor-1
+  Treasure Room DPS items (`stack_overflow`, `mech_keyboard`, `prompt_caching` — pure visible HUD stat mods).
+- **Runtime:** **15m 57s** total (~7.9k dec/s by `u0280`, 0 faults).
+- **Milestone checkpoint:** Exported weights-only `u0280` (= `best.pt`) to **`checkpoints/goal0c_v3_obs_v3.pt`** (3.11 MB).
+
+### `boss_monolith` Phase-Transition Curve (n=100 periodic, n=500 final)
+
+| Update (Decisions) | Win % | Die % | Timeout % | Med Play | Med Win | Dmg In | Dmg Out | Kills (Minions+Boss) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `u0040` (`573k`) | 0.0% | 67.0% | 33.0% | 106.7 s | — | 5.30 | 160.7 | 0.62 |
+| `u0080` (`1.15M`) | 0.0% | 18.0% | 82.0% | 120.0 s | — | 3.30 | 99.4 | 0.00 |
+| `u0120` (`1.72M`) | 0.0% | 21.0% | 79.0% | 120.0 s | — | 3.56 | 168.0 | 1.00 |
+| `u0160` (`2.29M`) | 0.0% | 25.0% | 75.0% | 120.0 s | — | 3.62 | 228.4 | 4.45 |
+| `u0200` (`2.86M`) | 0.0% | 57.0% | 43.0% | 114.9 s | — | 5.01 | 279.9 | 6.89 |
+| `u0240` (`3.44M`) | **32.0%** | 52.0% | 16.0% | 101.4 s | 101.9 s | 4.67 | 361.4 | 8.46 |
+| **`u0280` (`4.01M`, n=500)** | **66.2%** | **33.0%** | **0.8%** | **71.2 s** | **72.9 s** | **3.90** | **387.6** | **7.88** |
+
+### Final 500-Seed Results Across All Six Goal 0 Suites (`u0280`, Stochastic)
+
+| Suite | Best Random | Untrained (`obs_v3`) | **`v3` Win % (95% CI)** | Death % | Timeout % | Med Win | Dmg In | Hit % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `single_bug` | 76.1% | 72.3% | **100.0%** [99.2–100.0] | 0.0% | 0.0% | **3.20 s** | **0.29** | 31.2% |
+| `bug_swarm` | 17.6% | 16.4% | **100.0%** [99.2–100.0] | 0.0% | 0.0% | **13.68 s** | **1.18** | 41.2% |
+| `custom_arena` | 10.4% | 10.2% | **99.8%** [98.9–100.0] | 0.2% | 0.0% | **10.63 s** | **1.97** | 33.6% |
+| `mixed_room` | 6.2% | 1.4% | **99.2%** [98.0–99.7] | 0.8% | 0.0% | **10.03 s** | **2.05** | 50.3% |
+| `ranged_enemies` | 2.0% | 0.4% | **100.0%** [99.2–100.0] | **0.0%** | **0.0%** | **10.97 s** | **1.34** | **30.0%** |
+| `boss_monolith` | 0.0% | 0.0% | **66.2%** [61.9–70.2] | 33.0% | **0.8%** | **72.90 s** | 3.90 | **57.4%** |
+
+### Key Takeaways & Reproducible 3-Stage Curriculum
+
+1. **Both hypotheses confirmed cleanly:** Removing the free timeout haven (`timeout_penalty = 3.0`, no optimistic timeout
+   bootstrap) + Floor-1 DPS scaffolding completely broke the Phase-2 Cliff: Monolith shot accuracy leaped nearly **5×**
+   (`12.3% → 57.4%`), timeout collapsed (`94.2% → 0.8%`), and un-itemed standard `boss_monolith` surged `0% → 32% → 66.2%`
+   in the final 80 updates (still climbing steeply at `u0280`, with clean kills like `EVAL-BM-0014.json` in 68.8 s taking
+   only 2 half-hearts!).
+2. **Every non-boss suite is at 99.2–100.0% (0.0% timeouts across all five):** `single_bug` (100%), `bug_swarm` (100%),
+   `ranged_enemies` (100%, 10.97 s!), `custom_arena` (99.8%), `mixed_room` (99.2%).
+3. **Full reproducible Control-Layer curriculum recipe (for future retrains when `goal_dim > 0` / two-layer Progression interface lands):**
+   - Stage 1 (`configs/goal0c_mix.yaml`, 4M dec from scratch, `Reward v1`): bootstraps movement, aiming, obstacles, ranged dodging, and Monolith survival.
+   - Stage 2 (`configs/goal0c_v2.yaml`, 4M dec warm-start, `Reward v2`, `boss_hp_potential = 4.0`): drives all 5 non-boss rooms to 98–100% and Monolith survival to 94%.
+   - Stage 3 (`configs/goal0c_v3.yaml`, 4M dec warm-start, `Reward v3`, `timeout_penalty = 3.0` + `boss_scaffold_dps: true`): breaks the Phase-2 Cliff → 66.2% un-itemed Monolith kills (and still climbing!).
+   - *(Note: once `Reward v3` + `boss_scaffold_dps` are validated, a direct single-stage or 2-stage retrain with `Reward v3` from step 0 is also worth testing next time the input schema changes.)*
+
+### Imminent Post-Goal-0 ToDo (Before Goal 1)
+
+- **Zero-shot generalization / carryover test against an unseen enemy:** Add a fair `obs_v4` view for one or more
+  previously unseen enemies (e.g., Floor-1/Floor-2 roster additions like `merge_conflict`, `race_condition`, or
+  `jira_ticket` — note: requires an unseen sprite embedding slot or zero-init slot for the new sprite ID) and evaluate
+  the frozen Goal 0 policy zero-shot to measure how much spatial kiting, aiming, and dodging transfers without enemy-specific
+  training.
+- **Goal 1 theory-crafting:** Design the two-layer Control ↔ Progression command interface (`goal_dim > 0`) and remaining
+  Floor-1 fair observation views (`hallucination`, `stakeholder`, pedestals/items).
+
+---
+
+## Entry 11 — 2026-12-12: Goal 0 Decisively Achieved (`goal0c_mix_v4`) — 97.4% Monolith (23% Hitless!) & 99.8–100% Across All 5 Room Suites
+
+### Setup (`configs/goal0c_v4.yaml`)
+
+- **Warm-start (`--init`):** `checkpoints/goal0c_v3_obs_v3.pt` (`Reward v3` unchanged: `boss_hp_potential = 4.0`,
+  `timeout_penalty = 3.0`).
+- **Curriculum (`weights = [0.20, 0.22, 0.20, 0.34, 0.04]`, `boss_scaffold_dps: true`):**
+  Dialed DPS scaffolding down (`12% → 4%`) and focused **34%** on standard un-itemed Floor-1 Monolith while retaining
+  **62%** rehearsal across all non-boss suites.
+- **Polish schedule:** `lr: 1.2e-4 → 2.0e-5`, `ent: 0.008 → 0.002`, `4,000,000` decisions / 280 updates.
+- **Runtime:** **14m 13s** total (~7.8k dec/s, 0 faults).
+- **Final Goal 0 Milestone Checkpoint:** Exported weights-only `u0280` (= `best.pt`) to **`checkpoints/goal0c_v4_obs_v3.pt`** (3.11 MB).
+
+### Final 500-Seed Evaluation Across All Six Goal 0 Suites (`u0280`, Stochastic)
+
+| Suite (500 seeds) | Best Random | Untrained (`obs_v3`) | **`v4` Win % (95% CI)** | Death % | Timeout % | Med Win | Dmg In | Hitless % | Hit % | Pushes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `single_bug` | 76.1% | 72.3% | **100.0%** [99.2–100.0] | 0.0% | 0.0% | **2.53 s** | **0.08** | **92.6%** | 39.4% | 0.04 |
+| `bug_swarm` | 17.6% | 16.4% | **99.8%** [98.9–100.0] | 0.2% | 0.0% | **11.00 s** | **0.63** | **52.6%** | 49.6% | 0.31 |
+| `custom_arena` | 10.4% | 10.2% | **100.0%** [99.2–100.0] | **0.0%** | 0.0% | **9.67 s** | **1.32** | **24.2%** | 36.6% | 0.67 |
+| `mixed_room` | 6.2% | 1.4% | **99.8%** [98.9–100.0] | 0.2% | 0.0% | **9.13 s** | **1.61** | **14.0%** | 55.0% | 0.95 |
+| `ranged_enemies` | 2.0% | 0.4% | **100.0%** [99.2–100.0] | **0.0%** | 0.0% | **8.34 s** | **1.15** | **28.4%** | 40.2% | 0.17 |
+| `boss_monolith` | 0.0% | 0.0% | **97.4%** [95.6–98.5] | **2.6%** | **0.0%** | **56.43 s** | **1.64** | **23.0%** | **74.6%** | 1.00 |
+
+### Highlights & Session Wrap-Up
+
+1. **Goal 0 target (>80% Monolith) crushed:** Standard un-itemed Floor-1 Monolith reached **97.4%** (487/500, **0.0%
+   timeouts**, **1.64** half-hearts mean damage taken, **56.43 s** median kill vs. ~44 s theoretical 100%-uptime base
+   DPS floor, **74.6%** shot accuracy, and **23.0% hitless kills** — e.g. `EVAL-BM-0017.json` in 53.0 s with 0 damage!).
+2. **Near-flawless across all non-boss rooms:** 2,498 / 2,500 wins across `single_bug`, `bug_swarm`, `custom_arena`,
+   `mixed_room`, and `ranged_enemies` (**99.92%** combined!), with clean emergent Force Push conservation scaling by
+   threat (`0.04` on `single_bug` → `0.17` on `ranged_enemies` → `0.31` on `bug_swarm` → `0.67` on `custom_arena` →
+   `0.95` on `mixed_room` → `1.00` on `boss_monolith`).
+3. **Full reproducible 4-stage Control-Layer recipe (16M total decisions, ~68 min wall time on 1× RTX 4090):**
+   `configs/goal0c_mix.yaml` → `configs/goal0c_v2.yaml` → `configs/goal0c_v3.yaml` → `configs/goal0c_v4.yaml`.
+4. **Next session:**
+   1. Zero-shot carryover / generalization test of `checkpoints/goal0c_v4_obs_v3.pt` against an unseen enemy (`obs_v4`).
+   2. Goal 1 architecture & theory-crafting (two-layer Control ↔ Progression interface + remaining Floor-1 fair views).
+
+
+
