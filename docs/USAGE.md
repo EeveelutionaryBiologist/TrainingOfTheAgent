@@ -14,6 +14,7 @@ observations and rewards, record episodes and watch them. For why things are the
 - [Faults](#faults)
 - [Privileged access](#privileged-access)
 - [Baselines and evaluation](#baselines-and-evaluation)
+- [Training (`bota-agent train`)](#training-bota-agent-train)
 - [Command line](#command-line)
 - [Using it from Node](#using-it-from-node)
 - [Checks and benchmarks](#checks-and-benchmarks)
@@ -455,16 +456,78 @@ write_run(run, "runs/my_eval")
 
 The same policy on the same suite gives the same results with any number of environments and workers (tested).
 
+Trained checkpoints (both full `runs/train/.../checkpoints/*.pt` and stripped weights-only `checkpoints/*.pt`) can be
+evaluated directly via `ckpt:<path>` (stochastic) or `ckpt:<path>:det` (greedy `argmax`):
+
+```
+uv run bota-agent eval --suite boss_monolith --policy ckpt:runs/train/goal0c_mix_v1/checkpoints/latest.pt
+```
+
+## Training (`bota-agent train`)
+
+Trains `ControlNet` with recurrent PPO (`src/bota_agent/ppo.py`). Runs can be launched from a minimal YAML config file
+(see `configs/goal0c_mix.yaml` for a full example), from CLI flags, or both — precedence is strictly **CLI flags >
+YAML config > dataclass defaults**, and unknown YAML keys fail loudly.
+
+```
+# Train from a YAML curriculum / run config
+uv run bota-agent train --config configs/goal0c_mix.yaml
+
+# Weights-only warm start from an existing checkpoint (fresh Adam + fresh LR/entropy schedule)
+uv run bota-agent train --config configs/goal0c_mix.yaml \
+  --init runs/train/goal0c_mix_v1/checkpoints/latest.pt \
+  --name goal0c_mix_v2
+
+# Resume an interrupted run verbatim (restores optimizer state, update counter and decision count)
+uv run bota-agent train --config configs/goal0c_mix.yaml \
+  --resume runs/train/goal0c_mix_v2/checkpoints/latest.pt
+```
+
+### YAML config layout
+
+Every section is optional; omitted fields fall back to defaults in `PPOConfig`, `ModelConfig`, and `RewardConfig`:
+
+```yaml
+name: goal0c_mix_v2                      # output directory under runs/train/
+task: goal0c_mix                         # single_bug | goal0_mix | goal0c_mix | <scenario>
+task_kwargs:                             # passed directly to the task constructor
+  weights: [0.30, 0.25, 0.25, 0.14, 0.06]
+init_weights: checkpoints/goal0c_v1.pt   # optional warm-start checkpoint (same as --init)
+
+model: { core: gru, use_self_attn: false, use_items: false, fair_action_mask: true }
+reward: { version: 1, gamma: 0.996, hp_potential: 1.0, clear_bonus: 3.0 }
+ppo:
+  total_decisions: 4000000
+  envs: 112                              # alias for num_envs (workers defaults to 14)
+  workers: 14
+  lr: 3.0e-4
+  lr_end: 5.0e-5
+  save_every: 20                         # alias for save_every_updates
+  eval_every: 40                         # alias for eval_every_updates
+  eval_suites: [single_bug, bug_swarm, custom_arena, mixed_room, ranged_enemies, boss_monolith]
+```
+
+Notes:
+- `--init` works with both full training checkpoints and weights-only dumps (no `optimizer_state`). If `model:` /
+  `--core` is not overridden, `model_cfg` is inherited from the checkpoint automatically.
+- `reward.gamma` and `ppo.gamma` stay synced automatically if only one is specified.
+- Progress bars (`tqdm`) show live updates, ETA, throughput, win rate and return in interactive terminals (and per-suite
+  progress during evals); they auto-disable to clean line-by-line logs when output is redirected or `--no-progress` is
+  passed.
+- Outputs go to `runs/train/<name>/`: `config.json`, `metrics.jsonl`, `checkpoints/{ckpt_uNNNN,latest,best}.pt`, and
+  periodic `evals/uNNNN/<suite>/{summary.json,episodes.jsonl,recordings/}`.
+
 ## Command line
 
 ```
 uv run bota-harness info [--game-dir DIR] [--profile lean|full] [--allow-unpinned]
 uv run bota-harness bench [--scenario bug_room|full_run|<name>|<file>] [--envs N] [--workers N] [--secs S]
-                          [--obs v2|none] [--frame-skip N] [--probe] [--shared-code] [--json]
+                          [--obs v3|none] [--frame-skip N] [--probe] [--shared-code] [--json]
 uv run bota-harness replay FILE [FILE ...]
 uv run bota-harness view [FILE|FOLDER ...] [--port 8765] [--open]
 uv run bota-agent suites
-uv run bota-agent eval [--suite NAME] [--policy SPEC ...] [--episodes N] [--envs N] [--record N] [--out DIR] [--json]
+uv run bota-agent eval [--suite NAME] [--policy SPEC ...] [--episodes N] [--envs N] [--record N] [--out DIR] [--no-progress] [--json]
+uv run bota-agent train [--config FILE] [--init CKPT | --resume CKPT] [--task NAME] [--name RUN] [--no-progress] [...]
 ```
 
 - `info`: verifies the checkout and prints `describe()`.
