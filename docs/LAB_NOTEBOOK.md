@@ -569,8 +569,91 @@ Next step: define a Goal 0c task mixture (adding `ranged_enemies` + `boss_monoli
 > are superseded by `obs_v3`. Going forward (starting with Goal 0c), export and commit a compact weights-only milestone
 > dump (~3.2 MB, without `optimizer_state`) under `checkpoints/` per Entry 3 Policy #3.
 
+---
 
+## Entry 8 — 2026-12-12: Goal 0c First Run (`goal0c_mix_v1`, `obs_v3`, 4M Decisions)
 
+### Task Mixture (`Goal0cMixTask` in `src/bota_agent/tasks.py`)
 
+Added 5-bucket `goal0c_mix` task (`weights = 0.30 / 0.25 / 0.25 / 0.14 / 0.06`, `Goal0Reward v1` unchanged):
+- **Bucket 0 (30%):** Goal 0b rehearsal (`Goal0MixTask` with `0.15 / 0.35 / 0.35 / 0.15` sub-weights).
+- **Bucket 1 (25%):** Clean ranged combat (`flaky_test` / `spaghetti_code`, 1v1 stepping stones + duos + 3-packs, `depth ∈ {1, 2}`, 4 doors).
+- **Bucket 2 (25%):** Ranged + melee/hazard hybrids (1–2 ranged + 1–3 melee incl. `microservice`, obstacles/hazards/`custom_arena`, 25% lower HP).
+- **Bucket 3 (14%):** Standard floor-1 `boss="monolith"` (`end_on=("boss_kill",)`, 120 s limit, all 4 `SPECIAL_LAYOUTS` & 4 doors).
+- **Bucket 4 (6%):** Monolith Phase-2 endurance scaffolding (8–10 half-hearts / `guardrails`, `pushes ∈ {0, 1, 2}`) to expose Phase 2 (`microservice` spawns) earlier without unfair inputs.
 
+### Untrained `obs_v3` Baselines (`runs/baselines/goal0_v1_untrained`, 500 seeds each)
+
+- `ranged_enemies`: **0.4%** win `[0.1–1.4]`, 99.6% death, 6.00 dmg/ep.
+- `boss_monolith`: **0.0%** win `[0.0–0.8]`, 100.0% death, 6.43 dmg/ep.
+
+### Training Run (`runs/train/goal0c_mix_v1`)
+
+- **Config:** `ControlNet` GRU-256 + skip (`803,787` params, `obs_v3`), trained **from scratch**, `112` envs × `14` workers,
+  `T = 128`, `L = 32`, `epochs = 4`, `minibatches = 8`, `lr = 3e-4 → 5e-5`, `ent = 0.015 → 0.005`, `4,000,000` decisions
+  (`16M` frames, 280 updates).
+- **Wall time & throughput:** **18m 43s** total (including 7 periodic multi-suite evals), **~7.5–8.0k decisions/s** (~500×
+  real time), 0 faults.
+
+### Learning Curve (Periodic Evals, Stochastic Policy)
+
+| Update (Decisions) | `single_bug` | `bug_swarm` | `custom_arena` | `mixed_room` | `ranged_enemies` | `boss_monolith` (Win / Die / Dmg Out) |
+|---|---:|---:|---:|---:|---:|---:|
+| Step 0 (`untrained:gru`) | 72.3% | 16.4% | 10.2% | 1.4% | 0.4% | 0.0% / 100.0% / ~15 |
+| `u0040` (`572k`, n=100) | 64.0% | 8.0% | 23.0% | 19.0% | 3.0% | 0.0% / 100.0% / 37.2 |
+| `u0080` (`1.14M`, n=100) | 95.0% | 38.0% | 53.0% | 63.0% | 3.0% | 0.0% / 97.0% / 56.7 |
+| `u0120` (`1.72M`, n=100) | 100.0% | 93.0% | 69.0% | 77.0% | 7.0% | 0.0% / 98.0% / 52.6 |
+| `u0160` (`2.29M`, n=100) | 100.0% | 95.0% | 64.0% | 88.0% | 26.0% | 0.0% / 76.0% / 71.9 |
+| `u0200` (`2.86M`, n=100) | 100.0% | 60.0% | 79.0% | 85.0% | 28.0% | 0.0% / 30.0% / 89.2 |
+| `u0240` (`3.43M`, n=100) | 100.0% | 97.0% | 84.0% | 93.0% | 34.0% | 0.0% / 37.0% / 112.4 |
+| **`u0280` (`4.01M`, n=500)** | **100.0%** | **98.0%** | **93.4%** | **97.2%** | **75.0%** | **0.0% / 28.4% / 122.8** |
+
+### Final 500-Seed Breakdown (`u0280`, Stochastic)
+
+| Suite | Win % (95% CI) | Death % | Timeout % | Med Play | Med Win | Dmg In | Dmg Out | Shots (Hit %) | Pushes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `single_bug` | **100.0%** [99.2–100.0] | 0.0% | 0.0% | 3.6 s | 3.65 s | 0.59 | 12.8 | 11.2 (26.2%) | 0.92 |
+| `bug_swarm` | **98.0%** [96.4–98.9] | 2.0% | 0.0% | 17.9 s | 17.86 s | 2.02 | 65.3 | 48.1 (29.7%) | 1.00 |
+| `custom_arena` | **93.4%** [90.9–95.3] | 6.6% | **0.0%** | 14.4 s | 14.50 s | 3.04 | 37.1 | 41.9 (23.2%) | 1.01 |
+| `mixed_room` | **97.2%** [95.4–98.3] | 2.8% | **0.0%** | 13.0 s | 12.93 s | 1.86 | 57.2 | 35.2 (41.9%) | 0.98 |
+| `ranged_enemies` | **75.0%** [71.0–78.6] | **4.8%** | 20.2% | 40.9 s | 35.95 s | 2.33 | 30.3 | 106.6 (7.5%) | 0.86 |
+| `boss_monolith` | 0.0% [0.0–0.8] | **28.4%** | **71.6%** | **120.0 s** | — | 3.75 | **122.8** | 266.0 (12.5%) | 0.66 |
+
+### Key Diagnostic Findings
+
+1. **Ranged dodging breakthrough:** `ranged_enemies` jumped from **0.4% → 75.0%** with only **4.8% deaths**, surging from
+   34% to 75% in the final 40 updates alone — still clearly climbing when the 4M budget ended.
+2. **Goal 0b parity (with 0% timeouts):** Matches or beats `goal0_mix_v1` on all four `obs_v2` suites (`mixed_room` up to
+   97.2%, `custom_arena` timeouts dropped `2.8% → 0.0%`).
+3. **The Monolith — mastered survival, stalled on DPS:**
+   - Learned to survive **the full 120 s on 71.6% of seeds** (vs. 100% death in 10–13 s untrained), reaching Phase 2
+     (`≥180` dmg) on **9.4%** of seeds and peaking at **296.5 / 360 HP** (82% of Monolith's bar, `p50 = 129.5`, `p90 = 178.5`).
+   - **Bottleneck is aiming/positioning pressure, not dodging:** it fires 266/315 possible shots (84% uptime) but only
+     **12.5% hit** (~1.0 DPS vs. ~9.2 max DPS), staying far back / off-axis because under `Goal0Reward v1`
+     (`hp_potential = 1.0` across 360 HP), each shot is worth only `+0.0097` vs. `-0.40` per hit and `-4.0` death — so
+     timing out safely beats risking closer alignment.
+   - **Also under-trained:** once Monolith episodes started lasting 120 s (~1,800 decisions each), the 20% boss episode share
+     soaked up most rollout steps while LR was already decaying toward `5e-5` and entropy was still `2.73`.
+
+### Candidate Next Levers (Goal 0c v2)
+
+1. **Continue/resume from `goal0c_mix_v1/checkpoints/latest.pt`** with a fresh LR schedule (no need to re-learn melee & basic
+   dodging from scratch!).
+2. **Reward v2 (`boss_hp_potential` or higher `hp_potential` for bosses):** e.g., `hp_potential = 3.0–4.0` when `boss_hp_max > 0`
+   (still strictly Ng et al. potential-based and farming-proof) so landing shots on a 360 HP boss carries ~3–4× stronger
+   gradient (~`+0.03–0.04`/shot), pushing the policy from passive 120 s survival into decisive kills.
+3. **Replay check (2026-12-12, user observation):**
+   - **Emergent tactical cover usage:** On `boss_monolith` (`special_pillars`), the agent actively uses blocks as cover
+     against Monolith's stomp rings and volleys rather than relying solely on open-field dodging — hiding behind a pillar,
+     peeking for occasional potshots, and rotating cover as Monolith closes in. Still somewhat clumsy, and explains both
+     the high 120 s survival rate (71.6%, e.g., `EVAL-BM-0007`: 222.5 dmg dealt with only 1 half-heart taken) and the low
+     12.5% shot hit rate (shots clipped by cover / cautious peek cadence under the weak `+0.0097`/shot boss gradient).
+   - Confirms `GridEncoder` + entity encoders are learning genuine spatial/cover tactics from pure fair `obs_v3` inputs
+     (no engine-derived collision/time-to-impact cheats needed).
+
+### Tooling & Ergonomics Backlog (Updated 2026-12-12)
+
+- ~~**Progress bar (`tqdm`):**~~ Done (`tqdm` live bars in `ppo.py` + `cli.py` evals, auto-disabling cleanly on non-TTY / `--no-progress`).
+- ~~**Minimal YAML-driven trainer CLI:**~~ Done (`src/bota_agent/config.py`, `bota-agent train --config <yaml> --init <ckpt.pt>`, starter `configs/goal0c_mix.yaml`).
+- **Known behavior to revisit:** Corner-sticking on rocks/blocks/pillars (Entry 7) — keep in mind for replay review and potential `GridEncoder` improvements in a follow-up round.
 
