@@ -23,8 +23,9 @@ import numpy as np
 
 from bota_harness import EpisodeResult, Player, Scenario, StepData, Task, TestRoom, load_scenario
 
-# Reviewed obs_v2 room layouts grouped by difficulty (all use only floor/wall/rock/block/pit/spikes/prop).
+# Reviewed obs_v3 room layouts grouped by difficulty (all use only floor/wall/rock/block/pit/spikes/prop).
 LIGHT_LAYOUTS = ("empty", "four_rocks", "pillars", "scatter", "arena_corners")
+SPECIAL_LAYOUTS = ("empty", "special_pillars", "special_corner_rocks", "special_corner_pits")
 OBSTACLE_LAYOUTS = (
     "four_rocks", "pillars", "center_block", "rock_clusters", "rock_ring",
     "bunkers", "twin_walls", "checker", "vault", "generated",
@@ -261,10 +262,170 @@ class Goal0MixTask(BaseCombatTask):
         return out
 
 
+class Goal0cMixTask(BaseCombatTask):
+    """Weighted multi-room Goal 0c mixture over all `obs_v3`-reviewed enemies + The Monolith boss.
+
+    Designed for training from scratch on `obs_v3` while retaining strong rehearsal on Goal 0b rooms and
+    keeping rollout *decision* share balanced (~50/50 normal+ranged vs. boss once boss fights last ~50 s):
+
+    Buckets (default episode weights = 0.30, 0.25, 0.25, 0.14, 0.06):
+      0 (Goal 0b rehearsal):   delegates to `Goal0MixTask` (melee, swarms, Memory Leak, pits/spikes, low HP)
+      1 (Clean ranged):        1–3 `flaky_test` / `spaghetti_code` (solo stepping stones + duos + packs, depth 1–2)
+      2 (Ranged + melee/haz):  1–2 ranged + 1–3 melee (`bug`, `null_pointer`, `memory_leak`, `microservice`)
+                               across obstacle/hazard/custom layouts, occasionally lower starting HP
+      3 (Monolith standard):   `boss="monolith"`, floor 1, standard 6 HP / 1 Push, all 4 `SPECIAL_LAYOUTS` & 4 doors
+      4 (Monolith endurance):  `boss="monolith"`, floor 1, boosted HP/guardrails (8–10 half-hearts) & varied pushes
+                               (0/1/2) so the policy reaches Phase 2 (`microservice` spawns) and early boss kills
+    """
+
+    name = "goal0c_mix"
+
+    def __init__(
+        self,
+        reward_cfg: RewardConfig | None = None,
+        *,
+        weights: Sequence[float] = (0.30, 0.25, 0.25, 0.14, 0.06),
+        rehearsal_weights: Sequence[float] = (0.15, 0.35, 0.35, 0.15),
+        max_play_frames: int = 3600,
+        boss_max_play_frames: int = 7200,
+        randomize_door: bool = True,
+    ):
+        super().__init__(reward_cfg)
+        w = np.asarray(weights, dtype=np.float64)
+        if len(w) != 5 or (w < 0).any() or w.sum() <= 0:
+            raise ValueError(f"weights must be 5 non-negative numbers summing > 0, got {weights}")
+        self.weights = tuple((w / w.sum()).tolist())
+        self.max_play_frames = int(max_play_frames)
+        self.boss_max_play_frames = int(boss_max_play_frames)
+        self.randomize_door = bool(randomize_door)
+        self._rehearsal = Goal0MixTask(
+            reward_cfg=self.reward_cfg,
+            weights=rehearsal_weights,
+            max_play_frames=self.max_play_frames,
+            randomize_door=self.randomize_door,
+        )
+
+    def _pick_door(self, rng: np.random.Generator) -> str | None:
+        return str(DOORS[int(rng.integers(0, 4))]) if self.randomize_door else None
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        bucket = int(rng.choice(5, p=self.weights))
+
+        if bucket == 0:
+            return self._rehearsal.scenario(rng, env_index, episode_index)
+
+        door = self._pick_door(rng)
+
+        if bucket == 1:
+            # Clean ranged combat: Flaky Test & Spaghetti Code (stepping stones, duos, 3-packs)
+            depth = int(rng.choice([1, 2]))
+            sub = float(rng.random())
+            if sub < 0.25:
+                # 1v1 stepping stone for crisp telegraph & shot-dodging signal
+                layout: Any = str(LIGHT_LAYOUTS[int(rng.integers(0, len(LIGHT_LAYOUTS)))])
+                enemies = (str(rng.choice(["flaky_test", "spaghetti_code"])),)
+            elif sub < 0.70:
+                # Duo (heavily covers the `ranged_enemies` eval pair across empty/light & obstacle rooms)
+                if rng.random() < 0.45:
+                    layout = "empty" if rng.random() < 0.5 else str(LIGHT_LAYOUTS[int(rng.integers(0, len(LIGHT_LAYOUTS)))])
+                else:
+                    layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+                pair_pick = float(rng.random())
+                if pair_pick < 0.60:
+                    enemies = ("flaky_test", "spaghetti_code")
+                elif pair_pick < 0.80:
+                    enemies = ("flaky_test", "flaky_test")
+                else:
+                    enemies = ("spaghetti_code", "spaghetti_code")
+            else:
+                # 3-enemy ranged pack with cover
+                layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+                enemies = tuple(str(rng.choice(["flaky_test", "spaghetti_code"])) for _ in range(3))
+            return TestRoom(
+                depth=depth,
+                enemies=enemies,
+                layout=layout,
+                door=door,
+                max_play_frames=self.max_play_frames,
+            )
+
+        if bucket == 2:
+            # Ranged + melee / hazard hybrid rooms
+            depth = int(rng.choice([1, 2]))
+            lay_roll = float(rng.random())
+            if lay_roll < 0.10:
+                layout = CUSTOM_ARENA_ROWS
+            elif lay_roll < 0.55:
+                layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+            else:
+                layout = str(HAZARD_LAYOUTS[int(rng.integers(0, len(HAZARD_LAYOUTS)))])
+            n_ranged = int(rng.choice([1, 2], p=[0.65, 0.35]))
+            n_melee = int(rng.integers(1, 4))
+            ranged_list = [str(rng.choice(["flaky_test", "spaghetti_code"])) for _ in range(n_ranged)]
+            melee_list = [
+                str(rng.choice(["bug", "null_pointer", "memory_leak", "microservice"], p=[0.30, 0.30, 0.20, 0.20]))
+                for _ in range(n_melee)
+            ]
+            player = None
+            if rng.random() < 0.25:
+                hp = int(rng.choice([3, 4, 6]))
+                player = Player(health=hp, max_health=6)
+            return TestRoom(
+                depth=depth,
+                enemies=tuple(ranged_list + melee_list),
+                layout=layout,
+                door=door,
+                player=player,
+                max_play_frames=self.max_play_frames,
+            )
+
+        # Buckets 3 & 4: The Monolith boss on floor 1 across all 4 valid `special` arenas & 4 doors
+        layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+        if bucket == 3:
+            return TestRoom(
+                depth=1,
+                boss="monolith",
+                layout=layout,
+                door=door,
+                end_on=("boss_kill",),
+                max_play_frames=self.boss_max_play_frames,
+            )
+
+        # Bucket 4: Endurance / Phase-2 scaffolding (extra hearts/guardrails & varied Force Pushes)
+        profile = int(rng.integers(0, 3))
+        pushes = int(rng.choice([0, 1, 2], p=[0.20, 0.60, 0.20]))
+        if profile == 0:
+            player = Player(health=6, max_health=6, guardrails=4, pushes=pushes)
+        elif profile == 1:
+            player = Player(health=8, max_health=8, guardrails=2, pushes=pushes)
+        else:
+            player = Player(health=10, max_health=10, pushes=pushes)
+        return TestRoom(
+            depth=1,
+            boss="monolith",
+            layout=layout,
+            door=door,
+            player=player,
+            end_on=("boss_kill",),
+            max_play_frames=self.boss_max_play_frames,
+        )
+
+    def describe(self) -> dict[str, Any]:
+        out = super().describe()
+        out["weights"] = list(self.weights)
+        out["rehearsal_weights"] = list(self._rehearsal.weights)
+        out["randomize_door"] = self.randomize_door
+        out["max_play_frames"] = self.max_play_frames
+        out["boss_max_play_frames"] = self.boss_max_play_frames
+        return out
+
+
 def make_task(name: str, reward_cfg: RewardConfig | None = None, **kwargs: Any) -> BaseCombatTask:
     """Create a Goal 0 training task by short name."""
     if name == "single_bug":
         return SingleBugTask(reward_cfg=reward_cfg, **kwargs)
     if name == "goal0_mix":
         return Goal0MixTask(reward_cfg=reward_cfg, **kwargs)
+    if name == "goal0c_mix":
+        return Goal0cMixTask(reward_cfg=reward_cfg, **kwargs)
     return FixedScenarioCombatTask(name, reward_cfg=reward_cfg)

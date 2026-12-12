@@ -1,4 +1,4 @@
-"""Command line: `bota-agent suites | eval`."""
+"""Command line: `bota-agent suites | eval | train`."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,9 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
+
+from tqdm.auto import tqdm
 
 from .evaluate import evaluate, list_suites, load_suite, write_run
 from .policy import make_policy
@@ -37,20 +40,31 @@ def cmd_eval(args: argparse.Namespace) -> int:
     for spec in args.policy:
         policy = make_policy(spec, seed=args.seed)
         out = base / _label(spec)
-        last = [0.0]
+        bar = tqdm(
+            total=len(suite.seeds),
+            desc=spec,
+            unit="ep",
+            leave=False,
+            dynamic_ncols=True,
+            disable=True if args.no_progress else None,
+        )
 
-        def progress(done: int, total: int, spec=spec, last=last) -> None:
-            now = time.perf_counter()
-            if now - last[0] > 1.0 or done == total:
-                last[0] = now
-                print(f"\r{spec:12s} {done:5d}/{total} episodes", end="", file=sys.stderr, flush=True)
+        def progress(done: int, _total: int, bar=bar) -> None:
+            delta = done - bar.n
+            if delta > 0:
+                bar.update(delta)
 
-        eval_kw = {"frame_skip": args.frame_skip}
+        eval_kw: dict[str, Any] = {"frame_skip": args.frame_skip}
         if args.obs is not None:
             eval_kw["obs"] = args.obs
-        run = evaluate(policy, suite, num_envs=args.envs, workers=args.workers, record=args.record,
-                       recordings_dir=out / "recordings", progress=progress, **eval_kw)
-        print(file=sys.stderr)
+        try:
+            run = evaluate(
+                policy, suite, num_envs=args.envs, workers=args.workers, record=args.record,
+                recordings_dir=out / "recordings", progress=progress if not bar.disable else None,
+                **eval_kw,
+            )
+        finally:
+            bar.close()
         write_run(run, out)
         s = run.summary
         rows.append((spec, s, run.seconds))
@@ -71,49 +85,61 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def cmd_train(args: argparse.Namespace) -> int:
-    from .model import ModelConfig, load_obs_vocab
-    from .ppo import PPOConfig, train_ppo
-    from .tasks import RewardConfig
+    from .config import build_train_configs
+    from .ppo import train_ppo
 
-    ppo_cfg = PPOConfig(
-        task=args.task,
-        num_envs=args.envs,
-        workers=args.workers,
-        frame_skip=args.frame_skip,
-        seed=args.seed,
-        total_decisions=args.total_decisions,
-        rollout_steps=args.rollout_steps,
-        seq_len=args.seq_len,
-        num_minibatches=args.minibatches,
-        update_epochs=args.epochs,
-        gamma=args.gamma,
-        gae_lambda=args.gae_lambda,
-        lr=args.lr,
-        lr_end=args.lr_end,
-        ent_coef=args.ent_coef,
-        ent_coef_end=args.ent_coef_end,
-        out_dir=args.out,
-        run_name=args.name,
-        save_every_updates=args.save_every,
-        eval_every_updates=args.eval_every,
-        eval_suites=tuple(args.eval_suites),
-        eval_episodes=args.eval_episodes,
-        eval_final_episodes=args.eval_final_episodes,
-        eval_record=args.eval_record,
-        eval_deterministic=args.eval_det,
-        eval_envs=min(args.envs, 56),
-        eval_workers=args.workers,
-        resume=args.resume,
+    ns = vars(args)
+    ppo_map = {
+        "task": "task",
+        "envs": "num_envs",
+        "workers": "workers",
+        "frame_skip": "frame_skip",
+        "seed": "seed",
+        "total_decisions": "total_decisions",
+        "rollout_steps": "rollout_steps",
+        "seq_len": "seq_len",
+        "minibatches": "num_minibatches",
+        "epochs": "update_epochs",
+        "gamma": "gamma",
+        "gae_lambda": "gae_lambda",
+        "lr": "lr",
+        "lr_end": "lr_end",
+        "ent_coef": "ent_coef",
+        "ent_coef_end": "ent_coef_end",
+        "out": "out_dir",
+        "name": "run_name",
+        "save_every": "save_every_updates",
+        "eval_every": "eval_every_updates",
+        "eval_suites": "eval_suites",
+        "eval_episodes": "eval_episodes",
+        "eval_final_episodes": "eval_final_episodes",
+        "eval_record": "eval_record",
+        "eval_det": "eval_deterministic",
+        "init": "init_weights",
+        "resume": "resume",
+    }
+    ppo_overrides: dict[str, Any] = {dst: ns[src] for src, dst in ppo_map.items() if src in ns}
+    if ns.get("no_progress"):
+        ppo_overrides["progress_bar"] = False
+
+    model_overrides: dict[str, Any] = {}
+    if "core" in ns:
+        model_overrides["core"] = ns["core"]
+    if ns.get("self_attn"):
+        model_overrides["use_self_attn"] = True
+    if ns.get("use_items"):
+        model_overrides["use_items"] = True
+    if ns.get("no_fair_mask"):
+        model_overrides["fair_action_mask"] = False
+
+    ppo_cfg, model_cfg, reward_cfg, model_explicit = build_train_configs(
+        config_path=ns.get("config"),
+        ppo_overrides=ppo_overrides,
+        model_overrides=model_overrides,
     )
-    model_cfg = ModelConfig.from_vocab(
-        load_obs_vocab("v3"),
-        core=args.core,
-        use_self_attn=args.self_attn,
-        use_items=args.use_items,
-        fair_action_mask=not args.no_fair_mask,
-    )
-    reward_cfg = RewardConfig(gamma=args.gamma)
-    run_dir = train_ppo(ppo_cfg=ppo_cfg, model_cfg=model_cfg, reward_cfg=reward_cfg)
+    # When warm-starting/resuming without explicit model overrides, let `train_ppo` inherit `model_cfg` from checkpoint.
+    pass_model_cfg = model_cfg if (model_explicit or not (ppo_cfg.init_weights or ppo_cfg.resume)) else None
+    run_dir = train_ppo(ppo_cfg=ppo_cfg, model_cfg=pass_model_cfg, reward_cfg=reward_cfg)
     print(f"\ntraining finished: {run_dir}")
     return 0
 
@@ -128,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("eval", help="run policies on an evaluation suite and compare them")
     p.add_argument("--suite", default="single_bug", help="suite name in evals/ or path to a JSON file")
     p.add_argument("--policy", nargs="+", default=["null", "uniform", "sticky:8"],
-                   help="policies to evaluate: null, uniform, sticky[:hold] (default: all three baselines)")
+                   help="policies to evaluate: null, uniform, sticky[:hold], untrained[:core], ckpt:<path>[:det]")
     p.add_argument("--episodes", type=int, default=None, help="only the first N seeds of the suite")
     p.add_argument("--envs", type=int, default=32)
     p.add_argument("--workers", type=int, default=None)
@@ -137,40 +163,48 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=0, help="seed of the policies' own randomness")
     p.add_argument("--record", type=int, default=5, help="save recordings of the first N seeds (0 = none)")
     p.add_argument("--out", default="runs/eval", help="results go to <out>/<suite>/<time>/<policy>/")
+    p.add_argument("--no-progress", action="store_true", help="disable tqdm progress bar")
     p.add_argument("--json", action="store_true", help="one JSON line per policy instead of the table")
     p.set_defaults(fn=cmd_eval)
 
-    p = sub.add_parser("train", help="train ControlNet with recurrent PPO")
-    p.add_argument("--task", default="single_bug", help="training task: single_bug, goal0_mix, or a scenario name")
-    p.add_argument("--core", default="gru", choices=("gru", "mlp"))
-    p.add_argument("--self-attn", action="store_true")
-    p.add_argument("--use-items", action="store_true")
-    p.add_argument("--no-fair-mask", action="store_true")
-    p.add_argument("--envs", type=int, default=112)
-    p.add_argument("--workers", type=int, default=14, help="Node workers (default 14 leaves >=1 core free on 16C)")
-    p.add_argument("--frame-skip", type=int, default=4)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--total-decisions", type=int, default=500_000)
-    p.add_argument("--rollout-steps", type=int, default=128)
-    p.add_argument("--seq-len", type=int, default=32)
-    p.add_argument("--minibatches", type=int, default=8)
-    p.add_argument("--epochs", type=int, default=4)
-    p.add_argument("--gamma", type=float, default=0.996)
-    p.add_argument("--gae-lambda", type=float, default=0.95)
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--lr-end", type=float, default=5e-5)
-    p.add_argument("--ent-coef", type=float, default=0.015)
-    p.add_argument("--ent-coef-end", type=float, default=0.005)
-    p.add_argument("--out", default="runs/train")
-    p.add_argument("--name", default=None)
-    p.add_argument("--save-every", type=int, default=10)
-    p.add_argument("--eval-every", type=int, default=10)
-    p.add_argument("--eval-suites", nargs="*", default=["single_bug"])
-    p.add_argument("--eval-episodes", type=int, default=200)
-    p.add_argument("--eval-final-episodes", type=int, default=None)
-    p.add_argument("--eval-record", type=int, default=20)
-    p.add_argument("--eval-det", action="store_true")
-    p.add_argument("--resume", default=None, help="path to checkpoint .pt to resume from")
+    p = sub.add_parser(
+        "train",
+        help="train ControlNet with recurrent PPO (supports --config <yaml> and --init <ckpt.pt>)",
+        argument_default=argparse.SUPPRESS,
+    )
+    p.add_argument("--config", "-c", help="YAML run/curriculum config file (CLI flags override YAML values)")
+    p.add_argument("--init", help="checkpoint .pt for weights-only warm start (fresh optimizer & schedule)")
+    p.add_argument("--resume", help="checkpoint .pt to resume an interrupted run (restores optimizer & update)")
+    p.add_argument("--task", help="training task: single_bug, goal0_mix, goal0c_mix, or a scenario name (default: single_bug)")
+    p.add_argument("--core", choices=("gru", "mlp"), help="policy core architecture (default: gru)")
+    p.add_argument("--self-attn", action="store_true", help="enable entity self-attention layer")
+    p.add_argument("--use-items", action="store_true", help="include passive items list in SelfEncoder")
+    p.add_argument("--no-fair-mask", action="store_true", help="disable fair HUD-based push/active action masking")
+    p.add_argument("--envs", type=int, help="parallel environments (default: 112)")
+    p.add_argument("--workers", type=int, help="Node workers (default: 14, leaves >=1 core free on 16C)")
+    p.add_argument("--frame-skip", type=int, help="sim frames per decision (default: 4)")
+    p.add_argument("--seed", type=int, help="RNG seed (default: 0)")
+    p.add_argument("--total-decisions", type=int, help="total valid agent decisions (default: 500000)")
+    p.add_argument("--rollout-steps", type=int, help="decisions per env per update (default: 128)")
+    p.add_argument("--seq-len", type=int, help="truncated BPTT chunk length (default: 32)")
+    p.add_argument("--minibatches", type=int, help="PPO minibatches per epoch (default: 8)")
+    p.add_argument("--epochs", type=int, help="PPO epochs per update (default: 4)")
+    p.add_argument("--gamma", type=float, help="discount factor (default: 0.996)")
+    p.add_argument("--gae-lambda", type=float, help="GAE lambda (default: 0.95)")
+    p.add_argument("--lr", type=float, help="initial Adam learning rate (default: 3e-4)")
+    p.add_argument("--lr-end", type=float, help="final annealed learning rate (default: 5e-5)")
+    p.add_argument("--ent-coef", type=float, help="initial entropy bonus coefficient (default: 0.015)")
+    p.add_argument("--ent-coef-end", type=float, help="final annealed entropy coefficient (default: 0.005)")
+    p.add_argument("--out", help="output root directory (default: runs/train)")
+    p.add_argument("--name", help="run directory name")
+    p.add_argument("--save-every", type=int, help="save checkpoint every N updates (default: 10)")
+    p.add_argument("--eval-every", type=int, help="run periodic eval every N updates (default: 10)")
+    p.add_argument("--eval-suites", nargs="*", help="eval suite names (default: single_bug)")
+    p.add_argument("--eval-episodes", type=int, help="episodes per periodic eval (default: 200)")
+    p.add_argument("--eval-final-episodes", type=int, help="episodes for final eval (default: full suite)")
+    p.add_argument("--eval-record", type=int, help="replays to record per eval suite (default: 20)")
+    p.add_argument("--eval-det", action="store_true", help="use deterministic (argmax) decoding during eval")
+    p.add_argument("--no-progress", action="store_true", help="disable tqdm progress bars")
     p.set_defaults(fn=cmd_train)
 
     args = ap.parse_args(argv)

@@ -8,7 +8,7 @@ import numpy as np
 from bota_agent import evaluate, load_suite, make_policy
 from bota_agent.model import ModelConfig, load_obs_vocab
 from bota_agent.ppo import PPOConfig, compute_gae, load_checkpoint_policy, train_ppo
-from bota_agent.tasks import BaseCombatTask, Goal0MixTask, RewardConfig, SingleBugTask
+from bota_agent.tasks import BaseCombatTask, Goal0MixTask, Goal0cMixTask, RewardConfig, SingleBugTask, make_task
 from bota_harness import BotaVecEnv, Columns, REASONS, StepData
 
 EVENT_NAMES = ("damage_taken", "damage_dealt", "kills")
@@ -97,7 +97,7 @@ def test_reward_scale_invariant_across_10hp_and_150hp_rooms_and_outcome_ordering
 
 def test_goal0_mix_task_runs_in_vec_env_without_faults():
     task = Goal0MixTask()
-    env = BotaVecEnv(num_envs=8, task=task, workers=2, probe=True)
+    env = BotaVecEnv(num_envs=8, task=task, workers=2, probe=True, max_reset_retries=32)
     try:
         obs, info = env.reset(seed=123)
         task.on_reset(info["probe"], env.probe_names)
@@ -106,6 +106,60 @@ def test_goal0_mix_task_runs_in_vec_env_without_faults():
             assert np.isfinite(rew).all()
             if "_fault" in info:
                 assert not info["_fault"].any(), info["fault"]
+    finally:
+        env.close()
+
+
+def test_goal0c_mix_task_buckets_and_obs_v3_rollout():
+    task = make_task("goal0c_mix")
+    assert isinstance(task, Goal0cMixTask)
+    rng = np.random.default_rng(42)
+    seen_ranged, seen_boss_std, seen_boss_buf, seen_melee_only = 0, 0, 0, 0
+    for ep in range(250):
+        sc = task.scenario(rng, 0, ep)
+        if sc.boss == "monolith":
+            assert sc.end_on == ("boss_kill",)
+            assert sc.depth == 1
+            if sc.player is None:
+                seen_boss_std += 1
+            else:
+                seen_boss_buf += 1
+        else:
+            ranged = {"flaky_test", "spaghetti_code"}
+            if any(e in ranged for e in sc.enemies):
+                seen_ranged += 1
+            else:
+                seen_melee_only += 1
+    assert seen_melee_only > 20 and seen_ranged > 50 and seen_boss_std > 10 and seen_boss_buf > 3
+
+    # Verify live execution in BotaVecEnv under fair obs_v3 with zero faults / unreviewed
+    unrev_id = REASONS.index("unreviewed")
+    fault_id = REASONS.index("fault")
+    env = BotaVecEnv(num_envs=12, task=task, workers=2, probe=True, max_reset_retries=32)
+    try:
+        obs, info = env.reset(seed=777)
+        task.on_reset(info["probe"], env.probe_names)
+        assert obs["enemies"].shape[-1] == 20  # obs_v3
+        for _ in range(60):
+            obs, rew, term, trunc, info = env.step(env.action_space.sample())
+            assert np.isfinite(rew).all()
+            assert not (info["reason"] == unrev_id).any(), "unreviewed content leaked into goal0c_mix"
+            assert not (info["reason"] == fault_id).any(), f"fault in goal0c_mix: {info.get('fault')}"
+    finally:
+        env.close()
+
+
+def test_boss_monolith_initial_hp_probe_on_reset():
+    task = make_task("boss_monolith")
+    env = BotaVecEnv(num_envs=2, task=task, workers=1, probe=True, max_reset_retries=32)
+    try:
+        obs, info = env.reset(seed=99)
+        task.on_reset(info["probe"], env.probe_names)
+        idx_hp = list(env.probe_names).index("enemy_hp")
+        idx_boss_max = list(env.probe_names).index("boss_hp_max")
+        assert np.all(info["probe"][:, idx_hp] >= 359.0), info["probe"][:, idx_hp]
+        assert np.all(info["probe"][:, idx_boss_max] >= 359.0), info["probe"][:, idx_boss_max]
+        assert np.all(task._init_hp >= 359.0)
     finally:
         env.close()
 
@@ -170,3 +224,87 @@ def test_ppo_end_to_end_smoke_and_checkpoint_eval(tmp_path):
     pol2 = load_checkpoint_policy(latest, deterministic=True)
     ev2 = evaluate(pol2, load_suite("single_bug", episodes=2), num_envs=2, workers=1)
     assert ev2.summary["episodes"] == 2
+
+    # Export weights-only dump (no optimizer_state) and warm-start from YAML + `--init` via CLI
+    import torch
+    from bota_agent.cli import main as cli_main
+    from bota_agent.config import build_train_configs
+
+    weights_only = tmp_path / "weights_only.pt"
+    raw = torch.load(latest, map_location="cpu", weights_only=False)
+    raw.pop("optimizer_state", None)
+    torch.save(raw, weights_only)
+
+    yaml_path = tmp_path / "curriculum.yaml"
+    yaml_path.write_text(
+        "name: yaml_run\n"
+        "task: goal0c_mix\n"
+        "task_kwargs:\n"
+        "  weights: [0.4, 0.2, 0.2, 0.15, 0.05]\n"
+        "reward:\n"
+        "  clear_bonus: 3.5\n"
+        "ppo:\n"
+        "  envs: 4\n"
+        "  workers: 1\n"
+        "  rollout_steps: 16\n"
+        "  seq_len: 8\n"
+        "  minibatches: 2\n"
+        "  epochs: 2\n"
+        "  total_decisions: 64\n"
+        "  save_every: 1\n"
+        "  eval_every: 1\n"
+        "  eval_suites: [single_bug]\n"
+        "  eval_episodes: 2\n"
+        "  eval_final_episodes: 2\n"
+        "  eval_record: 0\n",
+        encoding="utf-8",
+    )
+    ppo_cfg, _, rew_cfg, model_explicit = build_train_configs(
+        config_path=yaml_path,
+        ppo_overrides={"run_name": "cli_override_name", "gamma": 0.99},
+    )
+    assert ppo_cfg.run_name == "cli_override_name"
+    assert ppo_cfg.gamma == 0.99 and rew_cfg.gamma == 0.99
+    assert rew_cfg.clear_bonus == 3.5
+    assert ppo_cfg.task_kwargs == {"weights": [0.4, 0.2, 0.2, 0.15, 0.05]}
+    assert not model_explicit
+
+    # Unknown YAML keys must fail loudly
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("ppo:\n  lrr: 0.001\n", encoding="utf-8")
+    try:
+        build_train_configs(config_path=bad_yaml)
+        raise AssertionError("expected ValueError on unknown key")
+    except ValueError as err:
+        assert "lrr" in str(err)
+
+    # Full CLI invocation with `--config` + weights-only `--init` + CLI override `--name`
+    rc = cli_main([
+        "train",
+        "--config", str(yaml_path),
+        "--init", str(weights_only),
+        "--name", "warm_cli",
+        "--out", str(tmp_path),
+    ])
+    assert rc == 0
+    warm_dir = tmp_path / "warm_cli"
+    warm_cfg = json.loads((warm_dir / "config.json").read_text())
+    assert warm_cfg["ppo"]["init_weights"] == str(weights_only)
+    assert warm_cfg["ppo"]["task_kwargs"]["weights"] == [0.4, 0.2, 0.2, 0.15, 0.05]
+    assert warm_cfg["reward"]["clear_bonus"] == 3.5
+    warm_metrics = [json.loads(l) for l in (warm_dir / "metrics.jsonl").read_text().splitlines()]
+    assert warm_metrics[0]["update"] == 1  # fresh schedule/counter on --init
+
+
+def test_repo_goal0c_yaml_loads_cleanly():
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+
+    cfg_file = Path(__file__).resolve().parents[1] / "configs" / "goal0c_mix.yaml"
+    ppo_cfg, model_cfg, rew_cfg, model_explicit = build_train_configs(config_path=cfg_file)
+    assert ppo_cfg.task == "goal0c_mix"
+    assert ppo_cfg.total_decisions == 4_000_000
+    assert len(ppo_cfg.eval_suites) == 6
+    assert model_cfg.core == "gru"
+    assert rew_cfg.gamma == ppo_cfg.gamma == 0.996
+    assert model_explicit

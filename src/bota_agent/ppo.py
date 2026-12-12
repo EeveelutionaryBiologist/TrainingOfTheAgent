@@ -17,13 +17,14 @@ import math
 import subprocess
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
+from tqdm.auto import tqdm
 
 from bota_harness import BotaVecEnv, REASONS
 
@@ -40,6 +41,7 @@ class PPOConfig:
 
     # Task & environment
     task: str = "single_bug"
+    task_kwargs: dict[str, Any] = field(default_factory=dict)
     num_envs: int = 112               # 14 workers x 8 envs (sweet spot on 7950X3D + RTX 4090)
     workers: int = 14                 # keeps >=1 full core free on 16-core / 32-thread CPU
     frame_skip: int = 4
@@ -79,6 +81,8 @@ class PPOConfig:
     eval_envs: int = 56
     eval_workers: int = 14
     log_every_updates: int = 1
+    progress_bar: bool = True
+    init_weights: str | None = None   # weights-only warm start (fresh Adam + LR/ent schedule)
     resume: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -197,6 +201,7 @@ def _run_periodic_eval(
     frame_skip: int,
     seed: int,
     label: str,
+    progress_bar: bool = True,
 ) -> dict[str, dict[str, Any]]:
     was_training = net.training
     net.eval()
@@ -206,12 +211,30 @@ def _run_periodic_eval(
             suite = load_suite(s_name, episodes=episodes)
             pol = TorchPolicy(net, device=device, deterministic=deterministic, seed=seed, name=label)
             s_out = out_dir / s_name
-            run = evaluate(
-                pol, suite,
-                num_envs=num_envs, workers=workers,
-                record=record, recordings_dir=s_out / "recordings",
-                frame_skip=frame_skip,
+            eval_bar = tqdm(
+                total=len(suite.seeds),
+                desc=f"eval:{s_name}",
+                unit="ep",
+                leave=False,
+                dynamic_ncols=True,
+                disable=None if progress_bar else True,
             )
+
+            def _cb(done: int, _total: int, bar=eval_bar) -> None:
+                delta = done - bar.n
+                if delta > 0:
+                    bar.update(delta)
+
+            try:
+                run = evaluate(
+                    pol, suite,
+                    num_envs=num_envs, workers=workers,
+                    record=record, recordings_dir=s_out / "recordings",
+                    progress=_cb if not eval_bar.disable else None,
+                    frame_skip=frame_skip,
+                )
+            finally:
+                eval_bar.close()
             write_run(run, s_out)
             results_summary[s_name] = run.summary
     finally:
@@ -235,11 +258,14 @@ def train_ppo(
     if abs(r_cfg.gamma - cfg.gamma) > 1e-6:
         raise ValueError(f"reward_cfg.gamma ({r_cfg.gamma}) must match ppo_cfg.gamma ({cfg.gamma})")
 
+    if cfg.init_weights and cfg.resume:
+        raise ValueError("Cannot specify both `init_weights` and `resume`; use `init_weights` for warm-start or `resume` to continue an interrupted run.")
+
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     device = configure_device(None, vram_headroom_gb=cfg.vram_headroom_gb)
 
-    train_task = task or make_task(cfg.task, reward_cfg=r_cfg)
+    train_task = task or make_task(cfg.task, reward_cfg=r_cfg, **cfg.task_kwargs)
     env = BotaVecEnv(
         num_envs=cfg.num_envs,
         task=train_task,
@@ -249,19 +275,35 @@ def train_ppo(
         max_reset_retries=32,
     )
 
+    pbar: Any = None
     try:
-        m_cfg = model_cfg or ModelConfig.from_vocab(env.obs_vocab)
+        ckpt: dict[str, Any] | None = None
+        if cfg.resume:
+            ckpt = load_checkpoint(cfg.resume, device=device)
+        elif cfg.init_weights:
+            ckpt = load_checkpoint(cfg.init_weights, device=device)
+
+        if model_cfg is not None:
+            m_cfg = model_cfg
+        elif ckpt is not None and "model_cfg" in ckpt:
+            m_cfg = ModelConfig(**ckpt["model_cfg"])
+        else:
+            m_cfg = ModelConfig.from_vocab(env.obs_vocab)
+
         net = ControlNet(m_cfg).to(device)
         optimizer = torch.optim.Adam(net.parameters(), lr=cfg.lr, eps=1e-5)
 
         start_update = 0
         global_decisions = 0
         if cfg.resume:
-            ckpt = load_checkpoint(cfg.resume, device=device)
+            assert ckpt is not None
             net.load_state_dict(ckpt["model_state"])
             optimizer.load_state_dict(ckpt["optimizer_state"])
             start_update = int(ckpt.get("update", 0))
             global_decisions = int(ckpt.get("global_decisions", 0))
+        elif cfg.init_weights:
+            assert ckpt is not None
+            net.load_state_dict(ckpt["model_state"])
 
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_tag = cfg.run_name or f"{cfg.task}-{m_cfg.core}-{stamp}"
@@ -315,13 +357,22 @@ def train_ppo(
         t_train0 = time.perf_counter()
 
         metrics_path = run_dir / "metrics.jsonl"
+        init_note = f" init={cfg.init_weights}" if cfg.init_weights else (f" resume={cfg.resume}" if cfg.resume else "")
         print(
             f"[PPO] run={run_tag} device={device} params={net.parameter_breakdown()['total']:,} "
-            f"envs={N} workers={cfg.workers} T={T} L={L} updates={num_updates} target_dec={cfg.total_decisions:,}",
+            f"envs={N} workers={cfg.workers} T={T} L={L} updates={num_updates} target_dec={cfg.total_decisions:,}{init_note}",
             flush=True,
         )
 
-        for rel_u in range(1, num_updates + 1):
+        pbar = tqdm(
+            range(1, num_updates + 1),
+            total=num_updates,
+            desc=run_tag,
+            unit="upd",
+            dynamic_ncols=True,
+            disable=None if cfg.progress_bar else True,
+        )
+        for rel_u in pbar:
             update = start_update + rel_u
             frac = min(1.0, global_decisions / max(1, cfg.total_decisions))
             cur_lr = cfg.lr + (cfg.lr_end - cfg.lr) * frac if cfg.anneal_lr else cfg.lr
@@ -573,6 +624,7 @@ def train_ppo(
                     num_envs=cfg.eval_envs, workers=cfg.eval_workers,
                     frame_skip=cfg.frame_skip, seed=cfg.seed,
                     label=f"{run_tag}:u{update}",
+                    progress_bar=cfg.progress_bar,
                 )
                 row["eval"] = {
                     s_name: {
@@ -596,18 +648,41 @@ def train_ppo(
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")
 
-            if cfg.log_every_updates > 0 and (rel_u % cfg.log_every_updates == 0 or is_last or "eval" in row):
+            if not pbar.disable:
+                pf: dict[str, str] = {
+                    "dec": f"{global_decisions / 1e6:.2f}M",
+                    "sps": f"{dec_per_sec / 1e3:.1f}k/s",
+                    "ent": f"{row['entropy']:.2f}",
+                }
+                if "win_rate" in row:
+                    pf["win"] = f"{100 * row['win_rate']:.0f}%"
+                    pf["ret"] = f"{row['return_mean']:+.2f}"
+                pbar.set_postfix(pf, refresh=False)
+
+            # In TTY mode (tqdm active), keep the bar clean and print full lines on evals / final update.
+            # In non-TTY or --no-progress mode, emit the full line every `log_every_updates`.
+            should_log = (
+                ("eval" in row or is_last)
+                if not pbar.disable
+                else (cfg.log_every_updates > 0 and (rel_u % cfg.log_every_updates == 0 or is_last or "eval" in row))
+            )
+            if should_log:
                 win_s = f"win={100*row['win_rate']:5.1f}% die={100*row['death_rate']:4.1f}% ret={row['return_mean']:+5.2f} dmg={row['dmg_in_mean']:.2f}" if "win_rate" in row else "warming up"
                 ev_s = ""
                 if "eval" in row:
                     ev_s = " | EVAL " + " ".join(f"{k}:{100*v['win']:.1f}%" for k, v in row["eval"].items())
-                print(
+                line = (
                     f"[u{update:04d} dec={global_decisions:8,d}] {dec_per_sec:6.0f} dec/s "
                     f"(roll {roll_secs:.2f}s upd {upd_secs:.2f}s) | {win_s} | "
-                    f"ent={row['entropy']:.2f} kl={row['approx_kl']:.4f} ev={explained_var:+.2f}{ev_s}",
-                    flush=True,
+                    f"ent={row['entropy']:.2f} kl={row['approx_kl']:.4f} ev={explained_var:+.2f}{ev_s}"
                 )
+                if not pbar.disable:
+                    tqdm.write(line)
+                else:
+                    print(line, flush=True)
 
         return run_dir
     finally:
+        if pbar is not None:
+            pbar.close()
         env.close()
