@@ -824,5 +824,160 @@ Inspecting `boss_monolith` damage histograms across `u0040 → u0280` revealed a
    1. Zero-shot carryover / generalization test of `checkpoints/goal0c_v4_obs_v3.pt` against an unseen enemy (`obs_v4`).
    2. Goal 1 architecture & theory-crafting (two-layer Control ↔ Progression interface + remaining Floor-1 fair views).
 
+---
+
+## Entry 12 — 2026-12-13: Fair `obs_v4` & Zero-Shot Carryover Test (`floor2_unseen` + `boss_infinite_loop`)
+
+### Setup (`obs_v4` + Unseen-Sprite Neutral Embedding)
+
+- **Observation `v4` (`js/core/observe.js`, `schema/obs_v4.json`, `docs/observation-spec.md`):**
+  - Byte layout unchanged (`7,348` B/env); appended 5 sprites (`num_sprites: 26 → 31`) and reviewed 4 enemies + 1 boss:
+    - Floor-2 unseen room (`scenarios/floor2_unseen.json`, `evals/floor2_unseen.json`, depth 2, `layout: "generated"`):
+      - `race_condition` (`zigzag`, body-only)
+      - `jira_ticket` (`turret`, `drawUnder` 4-way ground rays → `telegraph_kind = windup`)
+      - `deprecation_warning` (`orbit`, `drawOver` `"!"` mark → `telegraph_kind = windup`)
+    - Unseen boss (`scenarios/boss_infinite_loop.json`, `evals/boss_infinite_loop.json`, depth 2, `special_pillars`, 390 HP):
+      - `infinite_loop` (`draw` hunt `"!"` + red glow → `telegraph_kind = windup`)
+      - `loop_segment` (`worm_segment`, `draw` cyan pulse glow → `telegraph_kind = windup`, `alpha *= 0.6` when intangible, `noFrost: true`)
+  - **Verification:** **60/60 JS tests** (including full renderer cross-checks + hidden-state non-interference for all 5 new entities) and **75/75 Python tests** green.
+- **Unseen-sprite fix in `model.py`:** Replaced `.clamp(0, cfg.num_sprites)` (which would have silently aliased every unseen `obs_v4` sprite ID `> 26` onto `boss_monolith_cracked`) with a **neutral zero embedding** for out-of-vocab IDs (`in_vocab = (raw >= 0) & (raw <= cfg.num_sprites)`), keeping all in-vocab `obs_v3` outputs bit-exact identical.
+
+### Zero-Shot Carryover Results (`checkpoints/goal0c_v4_obs_v3.pt` Frozen, 500 Held-Out Seeds Each)
+
+Run output: `runs/eval/carryover_v1/` (`workers=14`, `envs=56`, `record=20` per policy).
+
+| Suite (500 seeds) | Policy | Win % (95% CI) | Death % | Timeout % | Med Play | Med Win | Dmg In | Hitless % | Mean Dmg Out (Max) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`floor2_unseen`** | `null` | 0.0% [0.0–0.8] | 100.0% | 0.0% | 7.8 s | — | 6.00 | 0.0% | 0.0 (0.0) |
+| | `uniform` | 2.0% [1.1–3.6] | 87.6% | 10.4% | 14.5 s | 33.7 s | 5.80 | 0.0% | 22.8 (65.0) |
+| | `sticky:8` | 5.0% [3.4–7.3] | 83.4% | 11.6% | 21.1 s | 21.3 s | 5.64 | 0.0% | 28.6 (100.5) |
+| | `untrained:gru` | 1.8% [0.9–3.4] | 84.8% | 13.4% | 14.2 s | 35.7 s | 5.75 | 0.0% | 23.1 (65.0) |
+| | **`goal0c_v4` (stoch)** | **94.2%** [91.8–95.9] | **0.0%** | 5.8% | 10.2 s | **9.8 s** | **1.14** | **27.0%** | 53.2 (95.0) |
+| | **`goal0c_v4` (det)** | **94.0%** [91.6–95.8] | 0.2% | 5.8% | 10.1 s | **9.8 s** | **1.12** | **29.8%** | 49.6 (111.0) |
+| **`boss_infinite_loop`** | `null` | 0.0% [0.0–0.8] | 100.0% | 0.0% | 20.0 s | — | 6.06 | 0.0% | 0.0 (0.0) |
+| *(390 HP, depth 2)* | `uniform` | 0.0% [0.0–0.8] | 100.0% | 0.0% | 11.5 s | — | 6.10 | 0.0% | 19.8 (62.3) |
+| | `sticky:8` | 0.0% [0.0–0.8] | 100.0% | 0.0% | 18.3 s | — | 6.17 | 0.0% | 22.8 (81.8) |
+| | `untrained:gru` | 0.0% [0.0–0.8] | 100.0% | 0.0% | 11.5 s | — | 6.09 | 0.0% | 20.3 (53.2) |
+| | **`goal0c_v4` (stoch)** | 0.0% [0.0–0.8] | 100.0% | 0.0% | 21.5 s | — | 6.31 | 0.0% | **160.4** (315.2; 27.0% P2) |
+| | **`goal0c_v4` (det)** | 0.0% [0.0–0.8] | 100.0% | 0.0% | 22.0 s | — | 6.29 | 0.0% | **166.1** (**371.9**; 28.6% P2) |
+
+### Key Takeaways
+
+1. **Massive zero-shot generalization on unseen room combat (`floor2_unseen`):** Without ever seeing `race_condition`,
+   `jira_ticket`, or `deprecation_warning` (and with zero sprite-identity embedding), `goal0c_v4` clears **94.2%** of
+   generated floor-2 rooms with **0/500 deaths** (27.0% hitless, 9.8 s median clear vs. 5.0% best random / 83.4% death).
+   The only failures (5.8%) are timeouts (0 deaths), likely obstacle/corner-hang cases (e.g., `EVAL-F2-0006`: 2 kills,
+   0 damage taken, 60 s timeout). Proves the isotropic ego-centric geometry, hostile-shot pooling, and telegraph channels
+   encode genuinely reusable combat primitives.
+2. **Strong partial carryover on an unseen boss (`boss_infinite_loop`):** Zero kills (100% death), yet it immediately
+   deals **7–8× more damage** than baselines (`160–166` mean vs. `~20`, peaking at **371.9 / 390 HP = 95.4%** in `:det`)
+   and reaches **Phase 2 on ~27–29%** of seeds — showing strong aiming/kiting/Force Push transfer (`~7.5 DPS`), while
+   confirming boss-specific bullet curtains and flying multi-segment bodies still need exposure in training.
+3. **User replay observation (`boss_infinite_loop`):** The agent tends to stick relatively close to the boss (a spacing habit
+   carried over from Monolith), which gets punished by Infinite Loop's `goto you;` gap-closer lunge — something a human
+   player also stumbles into at first. Confirms why boss-specific spacing / tactical stances matter.
+4. **Recordings ready to view:**
+   - `runs/eval/carryover_v1/floor2_unseen/20261213-201057/ckpt-TrainingOfTheAgent-checkpoints-goal0c_v4_obs_v3.pt/recordings/`
+   - `runs/eval/carryover_v1/boss_infinite_loop/20261213-201222/ckpt-TrainingOfTheAgent-checkpoints-goal0c_v4_obs_v3.pt/recordings/`
+
+---
+
+## Entry 13 — 2026-12-13: Goal 1 Two-Layer Architecture Locked (`Cerebellum` / `Cortex` / `Hippocampus` / `Intent`)
+
+### Floor-1 Fairness Audit (60 Unmodified `full_run` Seeds, 660 Rooms)
+
+Audited 60 complete Floor-1 floors (`avg = 11.0 rooms/floor`: `start`, ~6 `normal`, `treasure`, `shop`, `boss`, ~1 `secret`)
+and all 50 passive items against `obs_v4`:
+- **Only 3 room entities** remain unreviewed across all of Floor 1: `enemy:hallucination` (pickup mimic, ~6% of rooms),
+  `enemy:stakeholder` (~35% of Floor-1 bosses; `monolith` is ~65%), and `pickup:Pedestal` (Treasure / Shop / Boss items).
+- **Only 2 passive items** in the entire 50-item pool spawn familiars (`rubber_duck` → `Duck`, `unit_tests` → `UnitTest`);
+  0 passive items spawn custom-sprite projectiles.
+- Reviewing those 5 items in **`obs_v5`** unlocks **100% of unmodified Floor-1 runs** (including Treasure Rooms, Shops,
+  and both Floor-1 bosses) under strict §3.3 compliance.
+
+### Locked Component Naming & Architecture (Neuro-Inspired Dual-Process Split)
+
+```mermaid
+flowchart LR
+    OBS["Fair obs_v5\n(room state + 5x7 minimap)"] --> HIP["Hippocampus\n(persistent floor graph,\nroom/pickup state,\nrecent decision trace,\noptional LLM notes)"]
+    HIP -->|"Snapshot + WakeTrigger\n(event-driven)"| CTX["Cortex\nv1: Algorithmic Graph Planner\nv2: Local LLM Planner"]
+    CTX -->|"Intent\n(mode + target tx, ty)"| CER["Cerebellum\n(15 Hz recurrent PPO ControlNet,\nwarm-started from goal0c_v4)"]
+    OBS -->|"room-local\n(no minimap)"| CER
+    CER --> ACT["MultiDiscrete([9, 5, 2, 2])"]
+```
+
+1. **`Cerebellum` (Layer 1 — Fast Motor & Survival RL Policy, 15 Hz):**
+   - Goal-conditioned `ControlNet` (GRU-256 + reactive skip, warm-started from `checkpoints/goal0c_v4_obs_v3.pt` by
+     zero-initializing the new `Intent` input columns).
+   - **Learned survival-vs-goal tradeoff (no hard-coded fight-or-flight override):** Trained on `COMBAT` + cleared-room
+     `GOTO_POINT` + contested `GOTO_POINT` (live enemies/shots/Hallucinations under standard `-0.4` hit / `-4.0` death
+     penalties), so `Cerebellum` naturally dodges bullets/spikes and fights back when threatened while pursuing `Intent`.
+2. **`Cortex` (Layer 2 — Slow Strategic Planner, Event-Driven):**
+   - Pluggable strategic brain behind a single contract: `plan(snapshot: HippocampusSnapshot, trigger: WakeTrigger) -> Intent`.
+   - **Cortex v1 (Baseline & Synthetic Goal Generator):** Clean algorithmic graph planner over `Hippocampus` (explore
+     unvisited rooms → grab Treasure Room / helpful pickups → fight Boss → take Trapdoor).
+   - **Cortex v2 (Local LLM):** Local LLM consuming the exact same structured `HippocampusSnapshot` JSON (+ rolling
+     action-outcome history & optional scratchpad notes) and emitting structured `Intent` (+ updated notes).
+3. **`Hippocampus` (Persistent Fair Spatial & Episodic Memory, strictly §3.3-compliant):**
+   - Built solely from `obs` (`minimap`, `doors`, `player`, `hud`, `pickups`, `enemies_total`) with **zero privileged state**.
+   - **Schema v1 (`HippocampusSnapshot`):**
+     - `floor`: depth, persistent room graph keyed by `(gx, gy)` (survives scrolling off the 5×7 HUD window) storing
+       `state` (`seen` / `visited` / `current`), `icon`, `cleared` bool, `doors` (`up/right/down/left`: present/kind/locked/closed/crack),
+       and leftover visible `pickups` / `pedestals` per visited room.
+     - `room`: current `(gx, gy)`, `enemies_total`, `boss_bar` (`type`, `ratio`), visible `pickups` / `pedestals` / `trapdoor`
+       with room `(x, y)` and `price`, current `active_intent`.
+     - `player`: visible HUD state (`health`, `max_health`, `guardrails`, `credits`, `pushes`, `approvals`, stats, active
+       item + charge, held passive `items`, `damage_taken_in_room`).
+     - `recent_history` (rolling ring buffer, last `K = 10` `Cortex` calls): records `(decision_idx, room_coord, trigger,
+       chosen_intent, outcome, dmg_delta, hp_after, elapsed_s)` so `Cortex` directly observes immediate consequences of its
+       recent decisions.
+     - `notes` (optional compact string / short bullet list, ≤ 512 chars): unused by Algorithmic `Cortex v1`; writable by
+       LLM `Cortex v2` for multi-room plans (e.g., saving credits for a shop item).
+4. **`Intent` (Grounded Spatial Command `Cortex → Cerebellum`):**
+   - **Goal 1 modes:**
+     - `COMBAT` — clear active room/boss, avoid wandering out open doors.
+     - `GOTO_POINT(tx, ty)` — route around obstacles/pits/spikes to `(tx, ty)` (unifies doors, trapdoor, pickups, chests,
+       pedestals into one grounded spatial primitive).
+   - **Encoding:** `mode` one-hot + isotropic ego-centric target `[dx/960, dy/960, dist/960, ux, uy, tx/960, ty/576]`
+     (`intent_dim = 9` into `SelfEncoder`) + optional 1-channel `9×15` target-tile map into `GridEncoder`.
+
+### Locked `Cortex` Update Cycle (Synchronous Goal 1; Async Deferred)
+
+For Goal 1, `Cortex` runs synchronously between `env.step()` calls (0 elapsed sim frames → deterministic, reproducible,
+apples-to-apples between Algorithmic `Cortex v1` and Local LLM `Cortex v2`). Async non-paused LLM latency is deferred
+until clean synchronous behavior is characterized.
+
+**Wake Triggers (`WakeTrigger`):**
+1. `ROOM_ENTERED` — `player.fresh == 1` (reset or door crossing).
+2. `ROOM_CLEARED` — `enemies_total` drops `> 0 → 0` or doors flip `closed: 1 → 0`.
+3. `INTENT_COMPLETED` — `GOTO_POINT` reached within radius tolerance, or targeted pickup/pedestal disappeared.
+4. `THREAT_APPEARED` — `enemies_total` rises `0 → > 0` (e.g., `hallucination` reveal).
+5. `DAMAGE_SPIKE` — cumulative damage taken in the current room reaches `≥ 2` half-hearts since the last `Cortex` call
+   (early tactical intervention before HP reaches critical!).
+6. `STALLED` — `GOTO_POINT` active for `≥ 5.0 s` without meaningful net progress toward `(tx, ty)`.
+
+### Future Note: Expanded Tactical `Intent` Modes (Post-Goal 1)
+
+Beyond `COMBAT` and `GOTO_POINT`, the `Intent` mode enum can cleanly expand to **pre-trained tactical combat stances**
+and utility modes:
+- `BOMB_POINT(tx, ty)` — blow open secret-room wall cracks, tinted rocks, or crates safely.
+- `COMBAT_KITE` ("fight, keep distance") vs. `COMBAT_AGGRO` ("close/burst") — trained via light distance shaping in
+  `Cerebellum`. Combined with `DAMAGE_SPIKE` + `recent_history`, this lets `Cortex` observe *"took 2 dmg from Infinite
+  Loop lunge under `COMBAT`"* and adapt live by switching to `COMBAT_KITE`!
+
+### Implementation Roadmap for Goal 1
+
+1. **`obs_v5` (Complete Floor-1 Fairness):** Review & add `hallucination` (disguised as pickup until revealed!),
+   `stakeholder`, `Pedestal`, and the 2 familiar classes (`Duck`, `UnitTest`) + full renderer cross-checks & §3.3 leak tests.
+2. **`Hippocampus` + `Intent` + Algorithmic `Cortex v1`:** Implement the fair persistent floor graph, event/completion/damage
+   triggers, episodic `recent_history`, and baseline graph planner + unit tests on real Floor-1 runs.
+3. **Goal-Conditioned `Cerebellum` (`goal1_v1`):** Wire `intent_dim > 0` (and target tile channel in `GridEncoder`),
+   warm-start from `checkpoints/goal0c_v4_obs_v3.pt`, and train a mixed `COMBAT` (`goal0c` + `stakeholder` + `hallucination`)
+   + `GOTO_POINT` (cleared & contested obstacle rooms) curriculum.
+4. **Goal 1 Evaluation (`evals/full_run_floor1.json`):** Benchmark `Cerebellum + Cortex v1` vs. random/untrained baselines
+   on 500 unmodified Floor-1 seeds → then drop in **Local LLM `Cortex v2`** behind the exact same interface!
+
+
+
 
 
