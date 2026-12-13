@@ -1,8 +1,11 @@
-# Observation spec, version 3
+# Observation spec, version 5
 
 Status: version 1 built 2026-11-16 and reviewed 2026-11-18; version 2 carried out that review; version 3 (2026-12-10)
-adds reviewed views for `flaky_test`, `spaghetti_code`, `microservice`, and `monolith` (with general telegraph & height columns).
-Code: `js/core/observe.js`. Frozen layout: `schema/obs_v3.json` (`schema/obs_v1.json` and `schema/obs_v2.json` are kept as records).
+adds reviewed views for `flaky_test`, `spaghetti_code`, `microservice`, and `monolith`; version 4 (2026-12-13) adds
+Floor-2 carryover entities (`race_condition`, `jira_ticket`, `deprecation_warning`) and `infinite_loop` + `loop_segment`;
+version 5 (2026-12-13) completes **100% of Floor 1** by adding `hallucination` (disguised as its pickup until revealed),
+`stakeholder`, non-Terms `Pedestal` (with visible item & price columns), and familiars (`Duck`, `UnitTest`).
+Code: `js/core/observe.js`. Frozen layout: `schema/obs_v5.json` (`obs_v1.json`–`obs_v4.json` are kept as records).
 Tests: `js/test/observe.test.js` (what it may contain), `tests/test_observation.py` (transport).
 
 ## The rule and how it is enforced
@@ -36,14 +39,15 @@ hearts. Type indices start at 1; 0 means none. Nothing is normalised; that is th
 | `hud` | 11 | floor number, clock, boss bar, list totals |
 | `enemies`, `enemy_mask` | 32 × 20, 32 | visible enemies & reviewed bosses, nearest first |
 | `shots`, `shot_mask` | 96 × 8, 96 | projectiles of both sides and bombs, nearest first |
-| `pickups`, `pickup_mask` | 16 × 9, 16 | things on the floor, nearest first |
+| `pickups`, `pickup_mask` | 16 × 11, 16 | things on the floor (pickups, pedestals, trapdoor, pipe, disguised mimics), nearest first |
+| `familiars`, `familiar_mask` | 16 × 8, 16 | active familiars (`Duck`, `UnitTest`), nearest first |
 | `tiles` | 9 × 15 | tile class as drawn |
 | `tile_prop`, `tile_damaged` | 9 × 15 each | kind of destructible prop on a tile, and whether it shows damage |
 | `doors` | 4 × 5 | per side (up, right, down, left): present, kind, locked, closed, crack |
 | `minimap` | 5 × 7 × 8 | the minimap window around the current room |
 | `items`, `item_mask` | 64, 64 | passive items held, in pickup order |
 
-7,348 bytes per environment. Lists are sorted by distance to the player's sprite, then by position. Above a cap
+8,004 bytes per environment. Lists are sorted by distance to the player's sprite, then by position. Above a cap
 the nearest are kept and `hud.*_total` reports how many are on screen.
 
 ### `player`
@@ -106,11 +110,22 @@ An enemy with neither a visible sprite nor a shadow is not listed.
 
 | Column | Where it is on screen |
 |---|---|
-| `type` | the sprite: a pickup type, `pickup_chest_open`, `trapdoor`, `pipe` |
+| `type` | the sprite: a pickup type, `pickup_chest_open`, `pedestal`, `trapdoor`, `pipe` (disguised `Hallucination` reports its disguise pickup sprite here and is omitted from `enemies`) |
 | `x`, `y`, `vx`, `vy`, `fresh` | position and displacement (drops slide a little) |
 | `r` | size |
 | `alpha` | a pipe is drawn half transparent until it is active |
-| `price` | the price tag of a shop item, 0 otherwise |
+| `price` | the price tag of a shop pickup or pedestal item, 0 otherwise |
+| `item_kind` | item category floating above a `pedestal` (`vocab.item_kinds`: 0 none/empty, 1 `passive`, 2 `active`) |
+| `item_id` | index into `vocab.passive_items` (when `item_kind == 1`) or `vocab.active_items` (when `item_kind == 2`), 0 otherwise |
+
+### `familiars`
+
+| Column | Where it is on screen |
+|---|---|
+| `type` | the sprite drawn (`familiar_duck` or `orbital_test`) |
+| `x`, `y`, `vx`, `vy`, `fresh` | position and displacement over the last frame |
+| `r` | shadow / hitbox radius |
+| `flash` | hit flash (`UnitTest` blocking a shot or dealing contact damage) |
 
 ### Room
 
@@ -162,23 +177,32 @@ Only these may appear. Everything else in the game is behind the gate.
 | **Spaghetti Code** (`spaghetti_code`, `shooter`) | Body only: walks slowly, stops and wobbles (`scale = 1 + 0.06 sin(...)`, visible in `scale`) for 0.42 s before firing a 3-shot fan (`shot_enemy`). | Internal shot cooldown and remaining tell timer. Hit points. |
 | **Flaky Test** (`flaky_test`, `blink`, `drawOver`) | Body + contracting white ring (`drawOver`) during the last 0.35 s before firing (`telegraph_kind = windup`, `telegraph = k ∈ [0, 1]`). Fades (`alpha` drops to `0.08`) and teleports with its faint sprite & shadow moving to the destination. | Exact teleport timer, whether already fired when `left ≥ 0.35 s`, hit points. |
 | **The Monolith** (`monolith`, boss `monolith`, `draw`) | Swaps sprite from `boss_monolith` to `boss_monolith_cracked` in Phase 2; visual height `z = lift + air` above shadow; `telegraph_kind = ring` + progress `k` during stomp ground ring; `telegraph_kind = target` + `(tx, ty)` + progress during `leapPrep`/`leap` target ring; `telegraph_kind = windup` during glowing-eye `volley`/`decompose`. Boss bar in `hud`. Spawns `microservice` minions and `shot_enemy` projectiles. | Last attack chosen, ring offset, remaining volley count, minion spawn cooldown, idle/walk/recover timers. |
+| **Race Condition** (`race_condition`, `zigzag`) | Body only: fast erratic zigzag chaser with occasional sprint bursts. No custom draw hook. | Next zigzag flip timer, sprint timer, zigzag sign. Hit points. |
+| **Jira Ticket** (`jira_ticket`, `turret`, `drawUnder`) | Body + 4 red ground rays (`drawUnder`) during the last 0.45 s before firing a 4-way ring (`telegraph_kind = windup`, `telegraph = (0.45 - max(0, cd)) / 0.45`) and body scale pump during the last 0.35 s (visible in `scale`). | Exact cooldown when `cd ≥ 0.45 s`, next `+`/`×` parity when `cd ≥ 0.45 s`. Hit points. |
+| **Deprecation Warning** (`deprecation_warning`, `orbit`, `drawOver`) | Body (flying, orbits player) + yellow `"!"` mark (`drawOver`) while `tell > 0` before firing an aimed shot (`telegraph_kind = windup`, `telegraph = 1`). | Exact remaining `tell` timer, shot cooldown, orbit direction/radius. Hit points. |
+| **The Infinite Loop** (`infinite_loop`, boss `infinite_loop`, `draw`) | Flying worm head (`boss_infinite_loop`, `z = 0`); red glow + `"!"` mark while `huntTell > 0` (`telegraph_kind = windup`, `telegraph = 1`). Fires 3-shot `shot_enemy` fans during hunts. Boss bar in `hud`. | Phase flag (inferred from boss bar/path), remaining `huntT`/`huntTell`/`hunting`/`pulseT`/`biteCd` timers, ellipse/lemniscate parameters. |
+| **Infinite Loop Segment** (`loop_segment`, `worm_segment`, `draw`) | Flying worm body segment (`boss_infinite_loop_segment`); cyan glow while charged (`tellIn < 0 && fireIn >= 0` → `telegraph_kind = windup`, `telegraph = 1 - fireIn / 0.5`). Fades (`alpha *= 0.6`) while intangible/popping after head death; no frost shimmer (`frozen = 0`). Fires perpendicular or X-pattern `shot_enemy` pulses. | Queued `tellIn` before glow starts, pulse pattern (`perp`/`x`), `popIn` timer, proxy multiplier. |
+| **Hallucination** (`hallucination`, `mimic`, `draw`) | **Disguised (`mode == 'disguised'`):** reported *only* in `pickups` as its disguise pickup sprite (`r = pt.r`, `price = 0`), omitted from `enemies` and `hud.enemies_total` — 100% indistinguishable from a real pickup. **Revealed (`reveal`/`chase`):** disappears from `pickups` and appears in `enemies` as `enemy_hallucination` (flying). | Whether a floor pickup is a mimic before reveal, exact reveal distance (`120 px`), remaining `reveal` stun timer. Hit points. |
+| **The Stakeholder** (`stakeholder`, boss `stakeholder`, `draw`) | Floating boss (`flying = 1`), swaps sprite `boss_stakeholder` → `boss_stakeholder_angry` in Phase 2 (`hp ≤ 40%`); `spiralTell` contracting purple ring + `"?"` (`telegraph_kind = ring`, progress `k`); `retarget` stage-0 orange glow (`windup`, progress `k`); `rechange` yellow glow + shake (`windup`, `1`); `fans` `firstTell` `"!"` (`windup`, `1`). Boss bar in `hud`. | Attack queue, remaining fan count, spin angle/direction, waypoint target, held retarget projectiles before stop. |
 | Projectiles (`Projectile`) | A circle in the side's colour with its radius, or its own sprite. | Damage, remaining range, flags such as homing or piercing (their effect shows only as motion). |
 | Bomb (`Bomb`) | Sprite, blinking; faster in the last 0.6 s. | Exact fuse, damage, blast radius. |
 | Pickups (`Pickup`), all 11 types | Sprite, price tag, the opened chest. | The short delay before a fresh drop can be collected. What a chest holds. |
+| Pedestal (`Pedestal`, non-Terms) | `pedestal` sprite + visible item (`item_kind`, `item_id`) + shop `price` (0 when empty or free). Terms of Service pedestals (`q.terms != null`) remain behind the review gate. | Stored active-item charge on a swapped pedestal, touch/denied cooldowns. |
 | Trapdoor, Pipe | Sprite; the pipe is half transparent while inactive. | Where a pipe leads. |
 | Props (crate, bush, package, carton, sandcastle) | Sprite on the tile, damaged frame below half health. | Exact hit points. |
+| Familiars (`Duck`, `UnitTest`) | `familiar_duck` / `orbital_test` sprite, position/kinematics, `r`, `flash` (in `familiars` list). | Duck shoot cooldown & quack timer, UnitTest per-enemy hit cooldown map. |
 
 "Body only" means the enemy's behaviour has no drawing code of its own, so everything it shows is what
 `AI.drawBody` and the shadow draw. The observer verifies this against the loaded game.
 
-Not reviewed, therefore refused for now: remaining 43 enemy ids (among them Hallucination and Trojan), 13 further bosses,
-pedestals and Terms of Service, familiars, shots with sprites of their own.
+Not reviewed, therefore refused for now: remaining 38 enemy ids (among them Trojan), 11 further bosses,
+Terms of Service pedestals, shots with sprites of their own.
 
 ## The special cases of §3.3
 
-| Case | Version 1 | Test |
+| Case | Status (v5) | Test |
 |---|---|---|
-| Hallucination | Refused by the gate. Its later view must report the disguise pickup; the sprite cross-check will enforce that. | "review gate" tests |
+| Hallucination | **Reviewed in v5:** while disguised, reported exclusively in `pickups` as its disguise pickup sprite (never in `enemies` or `enemies_total`); moves to `enemies` only once revealed. Cross-checked against renderer. | "obs_v5: hallucination disguise/reveal" |
 | Trojan | Refused by the gate. Its later view must also paint the tile grid as a prop. | "review gate" tests |
 | Secret rooms | The crack on the wall is observed (`doors.crack`), since the game draws it for every hidden door. Otherwise a hidden door is absent from `doors`, its tile reads as wall, and the room and its connection are not on the map: a plain wall differs only in the crack flag. After a Force Push opens it, door, map cell and icon appear and the crack is gone. The crack is cross-checked against the background bake. | "secret rooms" |
 | Floor map | Compared with the HUD's drawing in every room of five floors, with README.md and the scanner. | "the minimap is what the HUD draws", "floor map" |
@@ -186,7 +210,7 @@ pedestals and Terms of Service, familiars, shots with sprites of their own.
 | Boss bar | Always, as the HUD draws it. | "boss bar" |
 | Graphics Glitch | The scrambled area (hearts, stats, active item or minimap) is zeroed with its `*_visible` flag at 0 on exactly the frames the HUD scrambles it. In the last second the HUD flickers on its own clock; the values are observed in the gaps, as a human reads them. Cross-checked frame by frame against the HUD's drawing. Without the game clock (`write(B)` with no clock) the area stays masked for the whole glitch. | "Graphics Glitch" |
 | Enemy internals | Not read. | "hidden state does not reach the observation" |
-| Pedestals, Terms of Service | Refused by the gate. | "review gate" tests |
+| Pedestals, Terms of Service | Non-Terms `Pedestal` reviewed in v5 (`pedestal` + visible `item_kind`/`item_id`/`price`); Terms of Service pedestals (`q.terms`) remain refused by the gate. | "obs_v5" & "review gate" tests |
 | RNG state, seed, other rooms | Not read. | "hidden state does not reach the observation" |
 | Inventory | The passive items held are observed as a list (`items`), justified by the pickup banner that names each one. Optional for the trainer. | "passive items" |
 

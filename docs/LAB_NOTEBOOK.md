@@ -967,10 +967,20 @@ and utility modes:
 
 ### Implementation Roadmap for Goal 1
 
-1. **`obs_v5` (Complete Floor-1 Fairness):** Review & add `hallucination` (disguised as pickup until revealed!),
-   `stakeholder`, `Pedestal`, and the 2 familiar classes (`Duck`, `UnitTest`) + full renderer cross-checks & §3.3 leak tests.
-2. **`Hippocampus` + `Intent` + Algorithmic `Cortex v1`:** Implement the fair persistent floor graph, event/completion/damage
-   triggers, episodic `recent_history`, and baseline graph planner + unit tests on real Floor-1 runs.
+1. ~~**`obs_v5` (Complete Floor-1 Fairness):**~~ **Done (`schema/obs_v5.json`, 8,004 B/env, 37 sprites).**
+   Reviewed `hallucination` (disguised as pickup in `pickups` only, omitted from `enemies`/`enemies_total` until revealed),
+   `stakeholder` (Phase 1 `boss_stakeholder` + Phase 2 `boss_stakeholder_angry`, `spiralTell`/`retarget`/`rechange`/`fans`
+   telegraphs), non-Terms `Pedestal` (`pickups` expanded `9 → 11` with `item_kind` + `item_id`), and familiars
+   (`familiars` `16 × 8` + `familiar_mask[16]` for `Duck` and `UnitTest`). Removed `"observation": "none"` from
+   `scenarios/full_run_floor1.json`. Verified **61/61 JS tests**, **75/75 Python tests**, and **0 unreviewed across 200
+   unmodified Floor-1 floors (2,228 rooms)**.
+2. ~~**`Hippocampus` + `Intent` + Algorithmic `Cortex v1`:**~~ **Done (`intent.py`, `hippocampus.py`, `cortex.py`, `evals/full_run_floor1.json`, `tests/test_two_layer.py`).**
+   Implemented `Intent` (`COMBAT` / `GOTO_POINT`, isotropic `INTENT_DIM = 9` + `9×15` target tile grid), fair
+   `Hippocampus` (persistent floor graph from `obs_v5` minimap + doors + teleport-delta room tracking, rolling
+   `K=10` `recent_history` action-outcome trace, optional `notes`, and all 6 wake triggers incl. `DAMAGE_SPIKE >= 2`
+   and `STALLED`), `AlgorithmicCortex` v1 (BFS over fair floor graph + stall skip memory), and `TwoLayerPolicy`
+   for `bota_agent.evaluate()`. Verified **4/4 unit/integration tests** + **25/25 unmodified Floor-1 stress runs**
+   reaching `floor_exit` (25/25 visited Treasure Room first; **median 22.0 `Cortex` calls/floor**, range 14–33).
 3. **Goal-Conditioned `Cerebellum` (`goal1_v1`):** Wire `intent_dim > 0` (and target tile channel in `GridEncoder`),
    warm-start from `checkpoints/goal0c_v4_obs_v3.pt`, and train a mixed `COMBAT` (`goal0c` + `stakeholder` + `hallucination`)
    + `GOTO_POINT` (cleared & contested obstacle rooms) curriculum.
