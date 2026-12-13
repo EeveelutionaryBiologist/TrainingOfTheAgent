@@ -35,6 +35,7 @@ function decode(f) {
     enemies: rows(f.enemies, f.enemy_mask, 'enemies'),
     shots: rows(f.shots, f.shot_mask, 'shots'),
     pickups: rows(f.pickups, f.pickup_mask, 'pickups'),
+    familiars: rows(f.familiars, f.familiar_mask, 'familiars'),
     tile: (c, r) => f.tiles[r * 15 + c],
     prop: (c, r) => ({ kind: V.prop_kinds[f.tile_prop[r * 15 + c] - 1] || null, damaged: f.tile_damaged[r * 15 + c] }),
     map: (gx, gy) => Object.fromEntries(mc.map((c, i) => [c, f.minimap[(gy * 7 + gx) * mc.length + i]])),

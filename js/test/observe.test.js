@@ -20,12 +20,12 @@ const obsOf = (env) => decode(env.observation());
 const rewrite = (env) => { const missing = env.observer.write(env.B, env.sim.host.clockMs); return { o: obsOf(env), missing }; };
 
 // ---------------------------------------------------------------------------------------------------------------
-test('the layout is the frozen version 3', () => {
-  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v3.json'), 'utf8'));
+test('the layout is the frozen version 5', () => {
+  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v5.json'), 'utf8'));
   assert.deepEqual(JSON.parse(JSON.stringify(L)), frozen,
     'fields or vocabularies changed: that is a new observation version (bump VERSION, then node js/node/schema.js --write)');
-  assert.equal(L.id, 'v3');
-  assert.equal(L.version, 3);
+  assert.equal(L.id, 'v5');
+  assert.equal(L.version, 5);
   assert.equal(L.bytes % 4, 0);
   for (const f of L.fields) if (f.dtype === 'f4') assert.equal(f.offset % 4, 0, `${f.name} is aligned`);
   const env = createEnv();
@@ -52,6 +52,15 @@ function assertRoomMatchesScreen(env, label) {
       const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y - 26 - q.z, s.y, 1e-2), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
       assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name === 'boss_infinite_loop') {
+      const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+      assert.equal(e.scale, f32(s.opts.scale === undefined ? 1 : s.opts.scale), `${label}: boss scale`);
+    } else if (s.name.startsWith('boss_stakeholder')) {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y - 30, s.y, 6.05), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
     } else {
       const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
@@ -69,15 +78,37 @@ function assertRoomMatchesScreen(env, label) {
       `${label}: shadow of ${e.typeName} shows r ${e.r}, flying ${e.flying}`);
   }
 
-  // things on the floor
+  // things on the floor (pickups, pedestals, trapdoor, pipe, disguised mimics)
   const pickups = o.pickups.slice();
-  for (const s of d.sprites.filter((x) => x.name.startsWith('pickup_') || x.name === 'trapdoor' || x.name === 'pipe')) {
-    const q = take(pickups, (k) => k.typeName === s.name && k.x === f32(s.x) && near(k.y, s.y, 2.01), `${s.name} at ${s.x},${s.y}`);
-    if (s.name === 'pipe') assert.equal(q.alpha, f32(s.opts.alpha));
+  for (const s of d.sprites.filter((x) => x.name.startsWith('pickup_') || x.name === 'trapdoor' || x.name === 'pipe' || x.name === 'pedestal')) {
+    if (s.name === 'pedestal') {
+      const q = take(pickups, (k) => k.typeName === 'pedestal' && k.x === f32(s.x) && near(k.y + 10, s.y, 1e-2), `${s.name} at ${s.x},${s.y}`);
+      if (q.item_kind > 0) {
+        const itemName = q.item_kind === 1 ? V.passive_items[q.item_id - 1] : V.active_items[q.item_id - 1];
+        const wantSprite = B.ITEMS[itemName] && B.ITEMS[itemName].sprite;
+        assert.ok(d.sprites.some((it) => it.name === wantSprite && f32(it.x) === q.x && near(q.y - 28, it.y, 4.05)),
+          `${label}: pedestal item sprite "${wantSprite}" drawn above pedestal`);
+      }
+    } else {
+      const q = take(pickups, (k) => k.typeName === s.name && k.x === f32(s.x) && near(k.y, s.y, 2.01), `${s.name} at ${s.x},${s.y}`);
+      if (s.name === 'pipe') assert.equal(q.alpha, f32(s.opts.alpha));
+    }
   }
   assert.equal(pickups.length, 0, `${label}: observed but not drawn: ${JSON.stringify(pickups[0])}`);
   const prices = d.calls.filter((c) => c.m === 'fillText' && /^\d+¢$/.test(String(c.a[0])) && c.fill !== 'rgba(0,0,0,0.6)');
   assert.deepEqual(prices.map((c) => parseInt(c.a[0], 10)).sort(), o.pickups.filter((q) => q.price).map((q) => q.price).sort(), `${label}: price tags`);
+
+  // familiars (Duck, UnitTest)
+  const fams = o.familiars.slice();
+  for (const s of d.sprites.filter((x) => x.name === 'familiar_duck' || x.name === 'orbital_test')) {
+    if (s.name === 'familiar_duck') {
+      take(fams, (k) => k.typeName === 'familiar_duck' && k.x === f32(s.x) && near(k.y - 10, s.y, 2.05), `${s.name} at ${s.x},${s.y}`);
+    } else {
+      const k = take(fams, (k) => k.typeName === 'orbital_test' && k.x === f32(s.x) && near(k.y, s.y, 1.55), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(k.flash, s.opts.flash ? 1 : 0, `${label}: orbital flash`);
+    }
+  }
+  assert.equal(fams.length, 0, `${label}: familiar observed but not drawn: ${JSON.stringify(fams[0])}`);
 
   // bombs (sprite) and plain shots (a filled circle of the shot's radius)
   const shots = o.shots.slice();
@@ -361,15 +392,15 @@ test('enemy health: only while the Code Review item draws health bars', () => {
 });
 
 test('boss bar: the ratio the HUD draws, and nothing about a boss before the fight is on screen', () => {
-  const env = createEnv({ observe: 'none' });   // stakeholder has no reviewed view yet, so check bar on bare observer
+  const env = createEnv({ observe: 'none' });   // friday_deploy has no reviewed view yet, so check bar on bare observer
   const obs = Observe.create(Observe.ID);
-  env.reset({ kind: 'test_room', seed: 'O-BOSS-1', boss: 'stakeholder', player: { god: true } });
+  env.reset({ kind: 'test_room', seed: 'O-BOSS-1', boss: 'friday_deploy', player: { god: true } });
   const B = env.B, boss = env.game.room.enemies.find((e) => e.isBoss);
   const missing = obs.write(B);
-  assert.deepEqual(missing, ['enemy:stakeholder'], 'the boss itself is not reviewed');
+  assert.deepEqual(missing, ['enemy:friday_deploy'], 'the boss itself is not reviewed');
   let o = decode(obs.f);
   assert.equal(o.enemies.length, 0, 'and is left out');
-  assert.deepEqual([o.hud.boss_bar, o.hud.boss_ratio, V.bosses[o.hud.boss_type - 1], o.hud.boss_side_quest], [1, 1, 'stakeholder', 0]);
+  assert.deepEqual([o.hud.boss_bar, o.hud.boss_ratio, V.bosses[o.hud.boss_type - 1], o.hud.boss_side_quest], [1, 1, 'friday_deploy', 0]);
   boss.hp = boss.maxHp * 0.25;
   obs.write(B);
   o = decode(obs.f);
@@ -628,17 +659,166 @@ test('lists are ordered by distance on screen; beyond the cap the nearest are ke
 test('review gate: scenarios with unreviewed content are refused', () => {
   const env = createEnv();
   const refused = (spec, what) => assert.throws(() => env.reset(spec), (err) => err instanceof Scenario.ScenarioError && !err.retryable && err.message.includes(`no reviewed view for: ${what}`), JSON.stringify(spec));
-  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['hallucination'] }, 'enemy:hallucination');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['trojan'] }, 'enemy:trojan');
   refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'trojan'] }, 'enemy:trojan');
-  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['jira_ticket'] }, 'enemy:jira_ticket');
-  refused({ kind: 'test_room', seed: 'O-GATE-1', boss: 'stakeholder' }, 'enemy:stakeholder');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['merge_conflict'] }, 'enemy:merge_conflict');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', boss: 'friday_deploy' }, 'enemy:friday_deploy');
   assert.equal(env.episode, null);
-  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice'] }).done, false, 'the reviewed seven are fine');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'hallucination'] }).done, false, 'the reviewed eleven are fine');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'monolith' }).done, false, 'monolith is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'infinite_loop' }).done, false, 'infinite_loop is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'stakeholder' }).done, false, 'stakeholder is reviewed');
   const ids = Object.keys(env.B.ENEMIES);
-  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice']);
-  assert.deepEqual(L.reviewed.bosses, ['monolith']);
+  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination']);
+  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder']);
+  assert.deepEqual(L.reviewed.familiars, ['Duck', 'UnitTest']);
   assert.ok(ids.length > 30, 'everything else in the game is still behind the gate');
+});
+
+test('obs_v5: hallucination disguise/reveal, stakeholder, pedestals, and familiars match renderer and obey §3.3', () => {
+  const env = createEnv({ frameSkip: 1 });
+
+  // 1. Hallucination (§3.3 mimic fairness): invisible to enemies/enemies_total while disguised, indistinguishable from pickup
+  env.reset({ kind: 'test_room', seed: 'O-V5-MIMIC', enemies: ['hallucination'], endOn: [], player: { god: true, items: ['code_review'] } });
+  const mim = env.game.room.enemies.find((e) => e.id === 'hallucination');
+  mim.x = 760; mim.y = 288; // keep far (>120px) from player
+  env.game.player.x = 200; env.game.player.y = 288;
+  env.observer.write(env.B, env.sim.host.clockMs);
+  let o = obsOf(env);
+  assert.equal(o.enemies.length, 0, 'disguised hallucination must NEVER appear in enemies');
+  assert.equal(o.hud.enemies_total, 0, 'disguised hallucination must NOT increment enemies_total');
+  assert.equal(o.pickups.length, 1, 'disguised hallucination appears only in pickups');
+  assert.equal(o.hud.pickups_total, 1);
+  assert.equal(o.pickups[0].typeName, env.B.PICKUP_TYPES[mim.state.disguise].sprite);
+  assertRoomMatchesScreen(env, 'hallucination disguised');
+
+  // Walk right up to the mimic -> reveals -> vanishes from pickups and enters enemies as enemy_hallucination
+  env.game.player.x = mim.x - 40; env.game.player.y = mim.y;
+  env.step(0, 0, 0, 0);
+  o = obsOf(env);
+  assert.equal(o.pickups.length, 0, 'revealed hallucination leaves pickups');
+  assert.equal(o.enemies.length, 1, 'revealed hallucination enters enemies');
+  assert.equal(o.enemies[0].typeName, 'enemy_hallucination');
+  assert.equal(o.enemies[0].hp_shown, 1, 'Code Review shows HP bar only after reveal');
+  assertRoomMatchesScreen(env, 'hallucination revealed');
+
+  // 2. The Stakeholder: Phase 1 spiralTell ring + fans "!" -> Phase 2 angry sprite + rechange + retarget
+  env.reset({ kind: 'test_room', seed: 'O-V5-STAKE', boss: 'stakeholder', layout: 'special_pillars', endOn: [], player: { god: true } });
+  let sawP1 = false, sawP2 = false, sawRing = false, sawWindup = false, sawShots = false;
+  for (let step = 0; step < 2400; step++) {
+    if (step === 300) {
+      const b = env.game.room.enemies.find((e) => e.id === 'stakeholder');
+      if (b) b.hp = b.maxHp * 0.35; // trigger Phase 2 rechange
+    }
+    const ep = env.step(step % 60 < 30 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    o = obsOf(env);
+    if (step % 8 === 0) assertRoomMatchesScreen(env, `stakeholder step ${step}`);
+    const st = o.enemies.find((e) => e.typeName === 'boss_stakeholder' || e.typeName === 'boss_stakeholder_angry');
+    assert.ok(st, `stakeholder present at step ${step}`);
+    if (st.typeName === 'boss_stakeholder') sawP1 = true;
+    if (st.typeName === 'boss_stakeholder_angry') sawP2 = true;
+    if (st.telegraph_kind === 2 && st.telegraph > 0) sawRing = true;
+    if (st.telegraph_kind === 1 && st.telegraph > 0) sawWindup = true;
+    if (o.shots.some((s) => s.typeName === 'shot_enemy')) sawShots = true;
+    if (sawP1 && sawP2 && sawRing && sawWindup && sawShots) break;
+  }
+  assert.ok(sawP1 && sawP2 && sawRing && sawWindup && sawShots,
+    JSON.stringify({ sawP1, sawP2, sawRing, sawWindup, sawShots }));
+  const sb = env.game.room.enemies.find((e) => e.id === 'stakeholder');
+  const beforeStake = Buffer.from(env.observer.raw);
+  sb.state.spin = 1.234; sb.state.spinDir = -sb.state.spinDir; sb.state.qi = 99;
+  env.observer.write(env.B, env.sim.host.clockMs);
+  assert.ok(beforeStake.equals(Buffer.from(env.observer.raw)), 'stakeholder hidden internals do not leak');
+
+  // 3. Pedestals (Treasure & Shop) + Familiars (Duck & UnitTest)
+  env.reset({ kind: 'full_run', seed: 'O-V5-FLOOR1', player: { god: true, items: ['rubber_duck', 'unit_tests'], credits: 99 } });
+  const tr = env.game.floor.findType('treasure').room;
+  const sh = env.game.floor.findType('shop').room;
+  env.game.teleport(tr);
+  env.step(0, 0, 0, 0);
+  o = obsOf(env);
+  const ped = o.pickups.find((q) => q.typeName === 'pedestal');
+  assert.ok(ped && ped.item_kind >= 1 && ped.item_id >= 1 && ped.price === 0, `treasure pedestal observed: ${JSON.stringify(ped)}`);
+  assert.equal(o.familiars.length, 3, '1 Duck + 2 UnitTest familiars observed');
+  assert.deepEqual(o.familiars.map((f) => f.typeName).sort(), ['familiar_duck', 'orbital_test', 'orbital_test']);
+  assertRoomMatchesScreen(env, 'treasure room with pedestal + familiars');
+
+  // Shop room: priced pedestals & pickups match price tags
+  env.game.teleport(sh);
+  env.step(0, 0, 0, 0);
+  o = obsOf(env);
+  assert.ok(o.pickups.some((q) => q.typeName === 'pedestal' && q.price > 0), 'shop pedestal price observed');
+  assertRoomMatchesScreen(env, 'shop room with priced pedestal');
+
+  // 4. Exhaustive Floor-1 sweep: every room across 15 random Floor-1 seeds passes obs_v5 with zero unreviewed flags
+  for (let i = 0; i < 15; i++) {
+    env.reset({ kind: 'full_run', seed: `O-V5-SWEEP-${i}`, player: { god: true } });
+    for (const cell of env.game.floor.cells.values()) {
+      env.game.teleport(cell.room);
+      if (env.game.state === 'bossIntro') env.game.state = 'play';
+      const miss = env.observer.write(env.B, env.sim.host.clockMs);
+      assert.equal(miss, null, `seed O-V5-SWEEP-${i} room ${cell.type} had unreviewed: ${JSON.stringify(miss)}`);
+    }
+  }
+});
+
+test('obs_v4: floor-2 enemies (race_condition, jira_ticket, deprecation_warning) and infinite_loop match renderer and hide internals', () => {
+  const env = createEnv({ frameSkip: 1 });
+  // 1. Floor 2 unseen enemies: race_condition, jira_ticket (rays + scale pump), deprecation_warning ("!" orbit)
+  env.reset({ kind: 'test_room', seed: 'O-V4-F2', depth: 2, enemies: ['race_condition', 'jira_ticket', 'deprecation_warning'], endOn: [], player: { god: true } });
+  let sawRace = false, sawJiraTell = false, sawJiraPump = false, sawDepTell = false, sawShots = false;
+  for (let step = 0; step < 360; step++) {
+    const ep = env.step(step % 40 < 20 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    const o = obsOf(env);
+    if (step % 5 === 0) assertRoomMatchesScreen(env, `floor2 step ${step}`);
+    const rc = o.enemies.find((e) => e.typeName === 'enemy_race_condition');
+    const jt = o.enemies.find((e) => e.typeName === 'enemy_jira_ticket');
+    const dw = o.enemies.find((e) => e.typeName === 'enemy_deprecation_warning');
+    if (rc) sawRace = true;
+    if (jt && jt.telegraph_kind === 1 && jt.telegraph > 0) sawJiraTell = true;
+    if (jt && jt.scale > 1.02) sawJiraPump = true;
+    if (dw && dw.telegraph_kind === 1 && dw.telegraph === 1) sawDepTell = true;
+    if (o.shots.some((s) => s.typeName === 'shot_enemy')) sawShots = true;
+  }
+  assert.ok(sawRace && sawJiraTell && sawJiraPump && sawDepTell && sawShots,
+    JSON.stringify({ sawRace, sawJiraTell, sawJiraPump, sawDepTell, sawShots }));
+
+  // Hidden floor-2 internals must not move observation bytes
+  const rcE = env.game.room.enemies.find((e) => e.id === 'race_condition');
+  const dwE = env.game.room.enemies.find((e) => e.id === 'deprecation_warning');
+  const beforeF2 = Buffer.from(env.observer.raw);
+  rcE.state.flip = 99.0; rcE.state.sprint = 0; dwE.state.radius = 199; dwE.state.dir = -dwE.state.dir;
+  env.observer.write(env.B, env.sim.host.clockMs);
+  assert.ok(beforeF2.equals(Buffer.from(env.observer.raw)), 'floor-2 hidden internals do not leak');
+
+  // 2. The Infinite Loop: head + 9 segments, hunt telegraph, segment glow telegraph, and death popping
+  env.reset({ kind: 'test_room', seed: 'O-V4-LOOP', depth: 2, boss: 'infinite_loop', layout: 'special_pillars', endOn: [], player: { god: true } });
+  let sawHead = false, sawSegs = false, sawHuntTell = false, sawSegTell = false, sawLoopShots = false;
+  for (let step = 0; step < 900; step++) {
+    const ep = env.step(step % 60 < 30 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    const o = obsOf(env);
+    if (step % 6 === 0) assertRoomMatchesScreen(env, `infinite_loop step ${step}`);
+    const head = o.enemies.find((e) => e.typeName === 'boss_infinite_loop');
+    const segs = o.enemies.filter((e) => e.typeName === 'boss_infinite_loop_segment');
+    if (head) sawHead = true;
+    if (segs.length === 9) sawSegs = true;
+    if (head && head.telegraph_kind === 1 && head.telegraph === 1) sawHuntTell = true;
+    if (segs.some((s) => s.telegraph_kind === 1 && s.telegraph > 0)) sawSegTell = true;
+    if (o.shots.some((s) => s.typeName === 'shot_enemy')) sawLoopShots = true;
+    if (sawHead && sawSegs && sawHuntTell && sawSegTell && sawLoopShots) break;
+  }
+  assert.ok(sawHead && sawSegs && sawHuntTell && sawSegTell && sawLoopShots,
+    JSON.stringify({ sawHead, sawSegs, sawHuntTell, sawSegTell, sawLoopShots }));
+
+  // Hidden infinite_loop internals (pulseT, huntT, u, dir, queued tellIn > 0) must not move observation bytes
+  const headE = env.game.room.enemies.find((e) => e.id === 'infinite_loop');
+  const beforeLoop = Buffer.from(env.observer.raw);
+  headE.state.pulseT = 99; headE.state.huntT = 88; headE.state.u = 1.234; headE.state.dir = -headE.state.dir;
+  env.observer.write(env.B, env.sim.host.clockMs);
+  assert.ok(beforeLoop.equals(Buffer.from(env.observer.raw)), 'infinite_loop hidden internals do not leak');
 });
 
 test('obs_v3: flaky_test, spaghetti_code, microservice and monolith telegraphs match renderer and hide internals', () => {
@@ -712,11 +892,10 @@ test('review gate: an unreviewed thing appearing mid-episode ends the episode, n
   const env = createEnv();
   const start = () => env.reset({ kind: 'full_run', seed: 'O-GATE-2', player: { god: true } });
   const cases = [
-    ['a Hallucination (disguised as a pickup)', (B, g) => g.spawnEnemy('hallucination', 300, 300), 'enemy:hallucination'],
     ['a Trojan (disguised as a prop)', (B, g) => g.spawnEnemy('trojan', 300, 300), 'enemy:trojan'],
-    ['a boss', (B, g) => g.spawnBoss('stakeholder', 480, 200), 'enemy:stakeholder'],
-    ['a pedestal', (B, g) => { g.teleport(g.floor.findType('treasure').room); }, 'pickup:Pedestal'],
-    ['a familiar', (B, g) => g.followers.push(new (class Duck { constructor() { this.x = 0; this.y = 0; } update() {} draw() {} })()), 'familiar:Duck'],
+    ['an unreviewed boss', (B, g) => g.spawnBoss('friday_deploy', 480, 200), 'enemy:friday_deploy'],
+    ['a Terms of Service pedestal', (B, g) => { g.room.pickups.push(new B.Pedestal('cold_brew', 480, 288, { terms: { clause: { sec: '1.1', fx: 'test', add: {} } } })); }, 'pickup:Pedestal:terms'],
+    ['an unreviewed familiar', (B, g) => g.followers.push(new (class Duck { constructor() { this.x = 0; this.y = 0; } update() {} draw() {} })()), 'familiar:Duck'],
     ['an unknown kind of projectile', (B, g) => g.room.projectiles.push(new (class Laser { constructor() { this.x = 5; this.y = 5; } update() {} draw() {} })()), 'projectile:Laser'],
     ['a shot with a sprite of its own', (B, g) => { const q = g.spawnProjectile({ x: 100, y: 100, vx: 0, vy: 0, team: 'enemy' }); q.sprite = 'enemy_bug_special'; const has = B.hasSprite; B.hasSprite = (n) => n === 'enemy_bug_special' || has(n); }, 'projectile sprite:enemy_bug_special'],
     ['a reviewed enemy that swaps its sprite', (B, g) => { const e = g.spawnEnemy('bug', 300, 300); e.spriteName = 'enemy_bug_angry'; }, 'enemy:bug'],
