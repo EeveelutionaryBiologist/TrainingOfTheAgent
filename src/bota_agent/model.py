@@ -1,4 +1,4 @@
-"""Control-Layer RL neural network architecture v1 for Binding of the Agent (`obs_v3`).
+"""Control-Layer RL neural network architecture v1 for Binding of the Agent (`obs_v5`).
 
 Implements the locked room-combat Actor-Critic specified in `docs/LAB_NOTEBOOK.md` (Entry 2):
   1. Inputs: `obs_v2` fair allowlist (excluding `minimap`, which belongs to the future Progression Layer).
@@ -66,7 +66,7 @@ H_ENEMIES_TOT, H_SHOTS_TOT, H_PICKUPS_TOT, H_ITEMS_TOT = 7, 8, 9, 10
 _SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
 
 
-def load_obs_vocab(obs_id: str = "v3") -> dict[str, list[str]]:
+def load_obs_vocab(obs_id: str = "v5") -> dict[str, list[str]]:
     """Load the frozen observation vocabulary from `schema/obs_<id>.json`."""
     path = _SCHEMA_DIR / f"obs_{obs_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -108,8 +108,8 @@ class ModelConfig:
     d_trunk: int = 256
     gru_update_bias: float = 1.0      # PyTorch GRU z-gate bias (+1.0 -> z0 ~= 0.73)
 
-    # Vocabulary sizes (defaults match schema/obs_v3.json; override from `env.obs_vocab` for future versions)
-    num_sprites: int = 26             # excluding index 0 ("none")
+    # Vocabulary sizes (defaults match schema/obs_v5.json; override from `env.obs_vocab` for future versions)
+    num_sprites: int = 37             # excluding index 0 ("none")
     num_tile_classes: int = 9
     num_prop_kinds: int = 5           # excluding 0 ("none")
     num_door_kinds: int = 6           # excluding 0 ("none")
@@ -580,8 +580,16 @@ class EntityEncoder(nn.Module):
         s_mask = shot_mask.bool()
         k_mask = pickup_mask.bool()
 
-        # 1. Enemies & reviewed bosses (B, 32, 20 in obs_v3; 15 cols padded gracefully if legacy)
-        e_type = enemies[:, :, 0].long().clamp(0, self.cfg.num_sprites)
+        # Helper: look up sprite embeddings safely. Any sprite ID outside `[0, cfg.num_sprites]`
+        # (e.g. evaluating a frozen `obs_v3` checkpoint zero-shot on newer `obs_v4` entities) gets a
+        # neutral zero embedding rather than silently clamping onto the last known sprite (`boss_monolith_cracked`).
+        def _embed_sprite(raw_ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+            in_vocab = (raw_ids >= 0) & (raw_ids <= self.cfg.num_sprites)
+            safe_ids = raw_ids.clamp(0, self.cfg.num_sprites)
+            return self.sprite_emb(safe_ids) * in_vocab.unsqueeze(-1).to(dtype)
+
+        # 1. Enemies & reviewed bosses (B, 32, 20 in obs_v3+; 15 cols padded gracefully if legacy)
+        e_raw = enemies[:, :, 0].long()
         e_geo = _ego_geometry(
             enemies[:, :, 1], enemies[:, :, 2], enemies[:, :, 3], enemies[:, :, 4], enemies[:, :, 6], player_kin
         )
@@ -617,10 +625,10 @@ class EntityEncoder(nn.Module):
             e_tel,                        # visual telegraph progress [0, 1]
             tdx, tdy, tdist,              # isotropic ego-centric target ring offset (0 unless target)
         ], dim=-1)
-        e_tok = self.enemy_mlp(torch.cat([e_geo, self.sprite_emb(e_type), e_attr, e_tel_oh], dim=-1))
+        e_tok = self.enemy_mlp(torch.cat([e_geo, _embed_sprite(e_raw, enemies.dtype), e_attr, e_tel_oh], dim=-1))
 
         # 2. Shots & Bombs (B, 96, 8)
-        s_type = shots[:, :, 0].long().clamp(0, self.cfg.num_sprites)
+        s_raw = shots[:, :, 0].long()
         s_geo = _ego_geometry(
             shots[:, :, 1], shots[:, :, 2], shots[:, :, 3], shots[:, :, 4], shots[:, :, 6], player_kin
         )
@@ -629,10 +637,10 @@ class EntityEncoder(nn.Module):
             shots[:, :, 6] / 32.0,        # r
             shots[:, :, 7],               # urgent (fast-blinking bomb)
         ], dim=-1)
-        s_tok = self.shot_mlp(torch.cat([s_geo, self.sprite_emb(s_type), s_attr], dim=-1))
+        s_tok = self.shot_mlp(torch.cat([s_geo, _embed_sprite(s_raw, shots.dtype), s_attr], dim=-1))
 
         # 3. Pickups (B, 16, 9)
-        k_type = pickups[:, :, 0].long().clamp(0, self.cfg.num_sprites)
+        k_raw = pickups[:, :, 0].long()
         k_geo = _ego_geometry(
             pickups[:, :, 1], pickups[:, :, 2], pickups[:, :, 3], pickups[:, :, 4], pickups[:, :, 6], player_kin
         )
@@ -642,7 +650,7 @@ class EntityEncoder(nn.Module):
             pickups[:, :, 7],             # alpha
             pickups[:, :, 8] / 30.0,      # price
         ], dim=-1)
-        k_tok = self.pickup_mlp(torch.cat([k_geo, self.sprite_emb(k_type), k_attr], dim=-1))
+        k_tok = self.pickup_mlp(torch.cat([k_geo, _embed_sprite(k_raw, pickups.dtype), k_attr], dim=-1))
 
         # Optional 1-layer masked self-attention across all entity tokens
         if self.self_attn is not None:
@@ -652,8 +660,8 @@ class EntityEncoder(nn.Module):
             all_tok = self.self_attn(all_tok, all_mask)
             e_tok, s_tok, k_tok = all_tok.split([ne, ns, nk], dim=1)
 
-        # Fair shot mask split using obs_v2 drawn sprite type: player shots vs hostile shots + bombs.
-        is_player_shot = s_type == self.cfg.player_shot_type_id
+        # Fair shot mask split using obs_v2+ drawn sprite type: player shots vs hostile shots + bombs.
+        is_player_shot = s_raw == self.cfg.player_shot_type_id
         player_shot_mask = s_mask & is_player_shot
         hostile_shot_mask = s_mask & ~is_player_shot
 

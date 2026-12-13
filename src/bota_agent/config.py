@@ -97,7 +97,7 @@ def build_train_configs(
     ppo_overrides: Mapping[str, Any] | None = None,
     model_overrides: Mapping[str, Any] | None = None,
     reward_overrides: Mapping[str, Any] | None = None,
-    obs_id: str = "v3",
+    obs_id: str = "v5",
 ) -> tuple[PPOConfig, ModelConfig, RewardConfig, bool]:
     """Merge YAML config + CLI overrides into `(PPOConfig, ModelConfig, RewardConfig, model_explicit)`.
 

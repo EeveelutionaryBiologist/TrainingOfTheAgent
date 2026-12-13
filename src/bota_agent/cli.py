@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--envs", type=int, default=32)
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--frame-skip", type=int, default=4)
-    p.add_argument("--obs", default=None, help="observation mode (default: suite setting or v3; use 'none' for unreviewed baselines)")
+    p.add_argument("--obs", default=None, help="observation mode (default: suite setting or v5; use 'none' for unreviewed baselines)")
     p.add_argument("--seed", type=int, default=0, help="seed of the policies' own randomness")
     p.add_argument("--record", type=int, default=5, help="save recordings of the first N seeds (0 = none)")
     p.add_argument("--out", default="runs/eval", help="results go to <out>/<suite>/<time>/<policy>/")

@@ -13,7 +13,7 @@ import pytest
 from bota_harness import REASONS, Player, ReferenceTask, ScenarioError, ScenarioTask, TestRoom
 from conftest import noop, random_actions
 
-SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v3.json").read_text())
+SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v5.json").read_text())
 
 
 def col(env, field, name):
@@ -24,9 +24,10 @@ def test_layout_is_the_frozen_schema_and_shapes_the_space(make_env, endless_task
     env = make_env(3, endless_task, workers=2)
     assert env.obs_layout == SCHEMA
     d = env.describe()["obs"]
-    assert (d["id"], d["version"], d["bytes"]) == ("v3", 3, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
-    assert d["reviewed"]["enemies"] == ["bug", "null_pointer", "memory_leak", "leaklet", "flaky_test", "spaghetti_code", "microservice"]
-    assert d["reviewed"]["bosses"] == ["monolith"]
+    assert (d["id"], d["version"], d["bytes"]) == ("v5", 5, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
+    assert d["reviewed"]["enemies"] == ["bug", "null_pointer", "memory_leak", "leaklet", "flaky_test", "spaghetti_code", "microservice", "race_condition", "jira_ticket", "deprecation_warning", "loop_segment", "hallucination"]
+    assert d["reviewed"]["bosses"] == ["monolith", "infinite_loop", "stakeholder"]
+    assert d["reviewed"]["familiars"] == ["Duck", "UnitTest"]
     obs, _ = env.reset(seed=0)
     assert list(obs) == [f["name"] for f in SCHEMA["fields"]]
     for f in SCHEMA["fields"]:
@@ -93,26 +94,37 @@ def test_observations_do_not_depend_on_the_process_layout(make_env):
 
 def test_review_gate_refuses_scenarios_and_ends_episodes(make_env, endless_task):
     env = make_env(3, endless_task)
-    for enemies, what in ((("hallucination",), "enemy:hallucination"), (("bug", "trojan"), "enemy:trojan"), (("jira_ticket",), "enemy:jira_ticket")):
+    for enemies, what in ((("bug", "trojan"), "enemy:trojan"), (("merge_conflict",), "enemy:merge_conflict")):
         with pytest.raises(ScenarioError, match=f"no reviewed view for: {what}"):
             env.reset(seed=0, options={"scenario": TestRoom(enemies=enemies)})
-    with pytest.raises(ScenarioError, match="enemy:stakeholder"):
-        env.reset(seed=0, options={"scenario": TestRoom(boss="stakeholder")})
+    with pytest.raises(ScenarioError, match="enemy:friday_deploy"):
+        env.reset(seed=0, options={"scenario": TestRoom(boss="friday_deploy")})
+    # Reviewed in v5: stakeholder, hallucination, pedestals, and familiars start cleanly under fair observation
+    obs_s, _ = env.reset(seed=0, options={"scenario": TestRoom(boss="stakeholder", layout="special_pillars")})
+    assert obs_s["enemy_mask"].sum() == 3 and (obs_s["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
+    obs_h, _ = env.reset(seed=0, options={"scenario": TestRoom(enemies=("hallucination",), end_on=(), player=Player(items=("rubber_duck", "unit_tests")))})
+    assert obs_h["enemy_mask"].sum() == 0 and obs_h["pickup_mask"].sum() == 3 and (obs_h["familiar_mask"].sum(axis=1) == 3).all()
     # Reviewed in v3: ranged enemies and monolith start cleanly under fair observation
     obs_m, _ = env.reset(seed=0, options={"scenario": TestRoom(boss="monolith", layout="special_pillars")})
     assert obs_m["enemy_mask"].sum() == 3 and (obs_m["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
     obs_r, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, enemies=("flaky_test", "spaghetti_code"))})
     assert (obs_r["enemy_mask"].sum(axis=1) == 2).all()
 
+    # Reviewed in v4: floor-2 carryover enemies and infinite_loop start cleanly under fair observation
+    obs_f2, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, enemies=("race_condition", "jira_ticket", "deprecation_warning"))})
+    assert (obs_f2["enemy_mask"].sum(axis=1) == 3).all()
+    obs_il, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, boss="infinite_loop", layout="special_pillars")})
+    assert (obs_il["enemy_mask"].sum(axis=1) == 10).all() and (obs_il["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
+
     env.reset(seed=0)
     env.step(noop(3))
     built = sum(s["instancesBuilt"] for s in env.worker_stats())
-    env.call(1, "spawn", "jira_ticket")          # privileged: an unreviewed enemy appears in env 1
+    env.call(1, "spawn", "merge_conflict")       # privileged: an unreviewed enemy appears in env 1
     obs, _, terminated, truncated, info = env.step(noop(3))
     assert list(truncated) == [False, True, False] and not terminated.any()
     assert info["reason"][1] == REASONS.index("unreviewed") == 8
     fault = info["fault"][1]
-    assert fault["kind"] == "unreviewed" and fault["what"] == ["enemy:jira_ticket"] and fault["seed"] == env.scenarios[1]["seed"]
+    assert fault["kind"] == "unreviewed" and fault["what"] == ["enemy:merge_conflict"] and fault["seed"] == env.scenarios[1]["seed"]
     assert info["result"][1].reason == "unreviewed"
     assert obs["enemy_mask"][1].sum() == 2, "the two Bugs are shown, the unreviewed enemy is not"
     obs, _, terminated, truncated, info = env.step(noop(3))

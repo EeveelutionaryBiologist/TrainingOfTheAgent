@@ -99,7 +99,7 @@ def test_isotropic_ego_geometry():
 
 
 def test_gru_initialization_and_param_counts():
-    cfg = ModelConfig.from_vocab(load_obs_vocab("v3"))
+    cfg = ModelConfig.from_vocab(load_obs_vocab("v5"))
     net = ControlNet(cfg)
     assert net.gru is not None
     h = cfg.d_trunk
@@ -256,7 +256,7 @@ def test_cuda_forward_and_vram_headroom():
 
 def test_torch_policy_evaluates_layout_invariantly():
     torch.manual_seed(0)
-    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v3")))
+    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5")))
     suite = load_suite("single_bug", episodes=4)
     p_a = TorchPolicy(net, device="cpu", deterministic=False, seed=42, name="untrained_gru")
     p_b = TorchPolicy(net, device="cpu", deterministic=False, seed=42, name="untrained_gru")
@@ -265,7 +265,32 @@ def test_torch_policy_evaluates_layout_invariantly():
     key = lambda r: (r.seed, r.reason, r.decisions, r.play_frames, tuple(sorted(r.events.items())))
     assert [key(r) for r in r_a.results] == [key(r) for r in r_b.results]
     assert r_a.policy["params"] == net.parameter_breakdown()["total"]
-    # Also confirm fair obs_v3 evaluation works on ranged_enemies and boss_monolith
+    # Also confirm fair obs_v4 evaluation works on ranged_enemies and boss_monolith
     for s_name in ("ranged_enemies", "boss_monolith"):
         ev = evaluate(TorchPolicy(net, device="cpu", seed=0), load_suite(s_name, episodes=2), num_envs=2, workers=1)
         assert ev.summary["episodes"] == 2 and all(r.reason not in ("fault", "unreviewed") for r in ev.results)
+
+
+def test_unseen_sprite_ids_use_neutral_zero_embedding():
+    """A frozen obs_v3 model (num_sprites=26) on obs_v4 unseen IDs (>26) must not alias the last sprite (26)."""
+    torch.manual_seed(0)
+    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v3")))
+    net.eval()
+    obs_last = _fake_obs(batch=1)
+    obs_last["enemies"][0, 0, 0] = 26.0   # boss_monolith_cracked (last in obs_v3)
+    obs_last["enemy_mask"][0, 0] = 1
+    obs_last["enemy_mask"][0, 1:] = 0
+
+    obs_unseen_a = {k: v.copy() for k, v in obs_last.items()}
+    obs_unseen_a["enemies"][0, 0, 0] = 27.0  # enemy_race_condition (obs_v4)
+
+    obs_unseen_b = {k: v.copy() for k, v in obs_last.items()}
+    obs_unseen_b["enemies"][0, 0, 0] = 30.0  # boss_infinite_loop (obs_v4)
+
+    with torch.no_grad():
+        l_last, v_last, _ = net.forward_step(obs_to_torch(obs_last, torch.device("cpu")), None)
+        l_a, v_a, _ = net.forward_step(obs_to_torch(obs_unseen_a, torch.device("cpu")), None)
+        l_b, v_b, _ = net.forward_step(obs_to_torch(obs_unseen_b, torch.device("cpu")), None)
+
+    assert not torch.allclose(l_last[0], l_a[0]), "unseen sprite ID must not silently clamp to boss_monolith_cracked"
+    assert torch.allclose(l_a[0], l_b[0], atol=1e-6) and torch.allclose(v_a, v_b, atol=1e-6), "all unseen IDs share neutral zero embedding"
