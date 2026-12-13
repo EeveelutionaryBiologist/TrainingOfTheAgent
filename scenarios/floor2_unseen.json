@@ -1,0 +1,12 @@
+{
+  "description": "Three unseen floor-2 enemies (Race Condition, Jira Ticket, Deprecation Warning) in a generated Legacy Codebase room. Pattern: zero-shot carryover room (reviewed in v4).",
+  "kind": "test_room",
+  "depth": 2,
+  "layout": "generated",
+  "enemies": [
+    "race_condition",
+    "jira_ticket",
+    "deprecation_warning"
+  ],
+  "maxPlayFrames": 3600
+}

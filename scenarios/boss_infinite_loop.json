@@ -1,0 +1,11 @@
+{
+  "description": "The Infinite Loop, floor 2's worm boss, in special_pillars; ends when it is beaten. Pattern: unseen boss carryover (reviewed in v4).",
+  "kind": "test_room",
+  "depth": 2,
+  "boss": "infinite_loop",
+  "layout": "special_pillars",
+  "endOn": [
+    "boss_kill"
+  ],
+  "maxPlayFrames": 7200
+}
