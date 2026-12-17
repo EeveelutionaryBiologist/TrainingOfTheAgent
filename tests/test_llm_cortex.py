@@ -33,7 +33,10 @@ from bota_agent.llm_cortex import (
     OllamaCortex,
     OllamaError,
     build_user_prompt,
+    gguf_model_tag,
+    load_cortex_registry,
     parse_cortex_response,
+    resolve_cortex_model,
 )
 from bota_agent.model import ControlNet, ModelConfig, load_obs_vocab
 from bota_harness import BotaEnv, FullRun, Player, ScenarioTask, TestRoom
@@ -446,4 +449,117 @@ def test_item_catalog_text_in_hippocampus_and_strategy_only_notes():
     assert "NEVER write factual state" in DEFAULT_SYSTEM_PROMPT
     notes_desc = CORTEX_RESPONSE_SCHEMA["properties"]["notes"]["description"]
     assert "Strategy-only" in notes_desc and "Never restate" in notes_desc
+
+
+def test_cortex_model_registry_gguf_import_and_strict_allowlist(tmp_path):
+    """Registry resolves presets, local .gguf files (with allow-list check & idempotent import), and direct tags."""
+    import subprocess
+
+    reg = load_cortex_registry()
+    assert "qwen-27b" in reg["models"] and "gemma4-26b-a4b" in reg["models"]
+    assert reg["defaults"]["cerebellum_device"] == "cpu"
+
+    # 1. Preset resolution
+    res_q = resolve_cortex_model("qwen-27b")
+    assert res_q.preset == "qwen-27b"
+    assert res_q.cerebellum_device == "cpu"
+    assert "27b" in res_q.config.model.lower()
+    assert res_q.config.timeout_s == 90.0
+
+    res_g = resolve_cortex_model("gemma4-26b-a4b")
+    assert res_g.preset == "gemma4-26b-a4b"
+    assert res_g.cerebellum_device == "cpu"
+
+    # 2. Local downloaded .gguf matching allow-list + idempotent Ollama registration
+    gguf_ok = tmp_path / "gemma-4-26b-a4b-Q4_K_M.gguf"
+    gguf_ok.write_bytes(b"GGUF-stub-content")
+
+    created_cmds: list[list[str]] = []
+    pulled: list[str] = []
+
+    class _StubClient(OllamaClient):
+        def list_models(self, timeout_s: float = 5.0) -> list[str]:
+            return list(pulled)
+
+    client = _StubClient("http://127.0.0.1:11434")
+
+    def fake_run(cmd, **_kw):
+        created_cmds.append(list(cmd))
+        pulled.append(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0, stdout="success", stderr="")
+
+    tag1 = client.ensure_gguf_model(gguf_ok, runner=fake_run)
+    assert tag1 == gguf_model_tag(gguf_ok) and len(created_cmds) == 1
+    # Second call sees tag in list_models() and skips `ollama create`
+    tag2 = client.ensure_gguf_model(gguf_ok, runner=fake_run)
+    assert tag2 == tag1 and len(created_cmds) == 1
+
+    res_gguf = resolve_cortex_model(str(gguf_ok), client=client, strict_allowlist=True)
+    assert res_gguf.preset == "gemma4-26b-a4b"
+    assert res_gguf.source_gguf == str(gguf_ok.resolve())
+    assert res_gguf.config.model == tag1
+
+    # 3. Strict allow-list rejects unlisted GGUF file or unlisted Ollama tag
+    gguf_bad = tmp_path / "random-unlisted-1b.gguf"
+    gguf_bad.write_bytes(b"GGUF-other")
+    with pytest.raises(ValueError, match="not in the Cortex allow-list"):
+        resolve_cortex_model(str(gguf_bad), strict_allowlist=True, register_gguf=False)
+    with pytest.raises(ValueError, match="not in the Cortex allow-list"):
+        resolve_cortex_model("totally-unknown:1b", strict_allowlist=True)
+
+    # Non-strict mode still allows ad-hoc tags/GGUFs cleanly
+    res_adhoc = resolve_cortex_model(str(gguf_bad), strict_allowlist=False, register_gguf=False)
+    assert res_adhoc.preset is None and res_adhoc.source_gguf == str(gguf_bad.resolve())
+
+    # 4. make_policy defaults Cerebellum to CPU for ollama policies (keeping GPU VRAM free for 26B-27B LLM)
+    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5"), goal_dim=INTENT_DIM, use_goal_grid=True))
+    ckpt_path = tmp_path / "dummy.pt"
+    torch.save({"model_cfg": net.cfg.to_dict(), "model_state": net.state_dict()}, ckpt_path)
+    p = make_policy(f"ollama:{ckpt_path}:gemma4-26b-a4b:det")
+    assert isinstance(p, TwoLayerPolicy)
+    assert str(p.device) == "cpu"
+    assert p.describe()["cortex_meta"]["preset"] == "gemma4-26b-a4b"
+    assert p.describe()["cortex_meta"]["cerebellum_device"] == "cpu"
+
+
+def test_ollama_client_graceful_think_fallback():
+    """If an Ollama model rejects the `think` field with HTTP 400, OllamaClient retries cleanly without it."""
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req_json = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_payloads.append(req_json)
+            if "think" in req_json:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "model does not support think"}).encode())
+                return
+            resp = {"message": {"role": "assistant", "content": '{"action":"combat","reason":"ok"}'}}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = OllamaClient(f"http://127.0.0.1:{port}")
+        r1 = client.chat(model="legacy-gguf", messages=[{"role": "user", "content": "hi"}], think=False)
+        assert "combat" in r1.content
+        assert len(seen_payloads) == 2 and "think" in seen_payloads[0] and "think" not in seen_payloads[1]
+        # Cached on subsequent calls: sends without `think` directly (1 request, no 400)
+        r2 = client.chat(model="legacy-gguf", messages=[{"role": "user", "content": "hi2"}], think=False)
+        assert "combat" in r2.content and len(seen_payloads) == 3 and "think" not in seen_payloads[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+
 

@@ -154,11 +154,13 @@ def _require_started(state: _RandomState) -> None:
 BASELINES = {"null": NullPolicy, "uniform": UniformRandomPolicy, "sticky": StickyRandomPolicy}
 
 
-def make_policy(spec: str, seed: int = 0) -> Policy:
+def make_policy(spec: str, seed: int = 0, *, cortex_options: Mapping[str, Any] | None = None) -> Policy:
     """Build a policy from a short spec:
       - "null", "uniform", "sticky", "sticky:<hold>"
       - "untrained" | "untrained:gru" | "untrained:mlp" (append ":det" for argmax)
-      - "ckpt:<path>" | "ckpt:<path>:det"
+      - "ckpt:<path>[:det]"
+      - "two_layer:<path>[:det]"
+      - "ollama:<ckpt>:<preset|ollama_tag|path.gguf>[:det]"
     """
     name, _, arg = spec.partition(":")
     if name == "null" and not arg:
@@ -190,11 +192,14 @@ def make_policy(spec: str, seed: int = 0) -> Policy:
         from .ppo import load_llm_two_layer_policy
         det = arg.endswith(":det")
         rest = arg[:-4] if det else arg
-        ckpt_path, sep, model_name = rest.partition(":")
-        if not sep or not ckpt_path or not model_name:
-            raise ValueError(f"ollama policy expects 'ollama:<ckpt>:<model>[:det]', got {spec!r}")
-        return load_llm_two_layer_policy(ckpt_path, model=model_name, deterministic=det, seed=seed)
+        ckpt_path, sep, model_spec = rest.partition(":")
+        if not sep or not ckpt_path or not model_spec:
+            raise ValueError(
+                f"ollama policy expects 'ollama:<ckpt>:<preset|tag|path.gguf>[:det]', got {spec!r}"
+            )
+        opts = dict(cortex_options or {})
+        return load_llm_two_layer_policy(ckpt_path, model=model_spec, deterministic=det, seed=seed, **opts)
     raise ValueError(
         f"unknown policy {spec!r}; available: null, uniform, sticky[:hold], untrained[:gru|mlp][:det], "
-        "ckpt:<path>[:det], two_layer:<path>[:det], ollama:<ckpt>:<model>[:det]"
+        "ckpt:<path>[:det], two_layer:<path>[:det], ollama:<ckpt>:<preset|tag|path.gguf>[:det]"
     )

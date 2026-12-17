@@ -6,16 +6,22 @@ and compiling validated JSON actions into grounded `Intent` objects for `Cerebel
 """
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import re
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol, Sequence
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
+import yaml
 
 from .cortex import CortexDecision
 from .hippocampus import (
@@ -140,12 +146,14 @@ class OllamaConfig:
     system_prompt: str | None = None
     raise_on_error: bool = False
     record_trace: bool = False
+    preset: str | None = None
+    source_gguf: str | None = None
 
     def resolved_base_url(self) -> str:
         return normalize_ollama_base_url(self.base_url)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "model": self.model,
             "base_url": self.resolved_base_url(),
             "temperature": self.temperature,
@@ -158,6 +166,11 @@ class OllamaConfig:
             "include_floor_map": self.include_floor_map,
             "keep_alive": self.keep_alive,
         }
+        if self.preset:
+            out["preset"] = self.preset
+        if self.source_gguf:
+            out["source_gguf"] = self.source_gguf
+        return out
 
 
 @dataclass(frozen=True)
@@ -189,10 +202,11 @@ class ChatTransport(Protocol):
 
 
 class OllamaClient:
-    """Zero-dependency HTTP client for a local Ollama server (`/api/chat`, `/api/tags`)."""
+    """Zero-dependency HTTP client for a local Ollama server (`/api/chat`, `/api/tags`) + GGUF import."""
 
     def __init__(self, base_url: str | None = None):
         self.base_url = normalize_ollama_base_url(base_url)
+        self._no_think_models: set[str] = set()
 
     def _request_json(
         self,
@@ -238,6 +252,55 @@ class OllamaClient:
         models = data.get("models") or []
         return [str(m["name"]) for m in models if isinstance(m, Mapping) and "name" in m]
 
+    def ensure_gguf_model(
+        self,
+        gguf_path: str | Path,
+        *,
+        tag: str | None = None,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> str:
+        """Ensure a local `.gguf` file is registered in Ollama via `ollama create` (idempotent)."""
+        path = Path(gguf_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"GGUF model file not found: {path}")
+        if path.suffix.lower() != ".gguf":
+            raise ValueError(f"expected a .gguf model file, got: {path}")
+
+        model_tag = tag or gguf_model_tag(path)
+        existing: list[str] = []
+        try:
+            existing = self.list_models()
+        except OllamaError:
+            existing = []
+        if model_tag in existing or f"{model_tag}:latest" in existing:
+            return model_tag
+
+        run_fn = runner or subprocess.run
+        env = dict(os.environ)
+        env["OLLAMA_HOST"] = self.base_url
+        with tempfile.NamedTemporaryFile("w", suffix=".Modelfile", encoding="utf-8", delete=False) as tf:
+            tf.write(f"FROM {path}\n")
+            modelfile_path = tf.name
+        try:
+            proc = run_fn(
+                ["ollama", "create", model_tag, "-f", modelfile_path],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise OllamaError(f"`ollama create {model_tag}` failed (rc={proc.returncode}): {err}")
+        except FileNotFoundError as exc:
+            raise OllamaError("`ollama` CLI not found on PATH; cannot register local .gguf file") from exc
+        finally:
+            try:
+                os.unlink(modelfile_path)
+            except OSError:
+                pass
+        return model_tag
+
     def chat(
         self,
         *,
@@ -258,13 +321,22 @@ class OllamaClient:
             payload["format"] = dict(format_schema)
         if options:
             payload["options"] = dict(options)
-        if think is not None:
+        if think is not None and model not in self._no_think_models:
             payload["think"] = bool(think)
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
 
         t0 = time.perf_counter()
-        raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+        try:
+            raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+        except OllamaError as exc:
+            # Some Ollama models / custom GGUFs reject the `think` parameter with HTTP 400; retry cleanly once.
+            if "think" in payload and "HTTP 400" in str(exc) and "think" in str(exc).lower():
+                self._no_think_models.add(model)
+                payload.pop("think", None)
+                raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+            else:
+                raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         msg = raw.get("message")
@@ -615,3 +687,185 @@ class OllamaCortex:
                 "fallback": True,
             })
         return decision
+
+
+# =============================================================================
+# Declarative Cortex Model Registry & Local `.gguf` Resolver
+# =============================================================================
+
+_CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
+DEFAULT_CORTEX_REGISTRY = _CONFIG_DIR / "cortex_models.yaml"
+
+_OLLAMA_CFG_KEYS = frozenset({
+    "base_url",
+    "temperature",
+    "num_ctx",
+    "num_predict",
+    "think",
+    "timeout_s",
+    "max_retries",
+    "include_room_map",
+    "include_floor_map",
+    "keep_alive",
+    "system_prompt",
+    "raise_on_error",
+    "record_trace",
+})
+
+
+def gguf_model_tag(gguf_path: str | Path) -> str:
+    """Deterministic Ollama tag for a local `.gguf` file based on sanitized filename + path/size digest."""
+    path = Path(gguf_path).expanduser().resolve()
+    slug = re.sub(r"[^a-z0-9._-]+", "-", path.stem.lower()).strip("-._")[:40] or "model"
+    size = path.stat().st_size if path.is_file() else 0
+    digest = hashlib.sha256(f"{path}:{size}".encode("utf-8")).hexdigest()[:8]
+    return f"bota-gguf-{slug}-{digest}"
+
+
+def load_cortex_registry(path: str | Path | None = None) -> dict[str, Any]:
+    """Load the declarative Cortex model allow-list (`configs/cortex_models.yaml`)."""
+    reg_path = Path(path) if path is not None else DEFAULT_CORTEX_REGISTRY
+    if not reg_path.exists():
+        return {"defaults": {}, "models": {}}
+    raw = yaml.safe_load(reg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"cortex model registry must be a YAML mapping, got {type(raw).__name__}")
+    return {
+        "defaults": dict(raw.get("defaults") or {}),
+        "models": {str(k): dict(v or {}) for k, v in (raw.get("models") or {}).items()},
+        "path": str(reg_path),
+    }
+
+
+def _match_preset_for_gguf(filename: str, models: Mapping[str, Mapping[str, Any]]) -> tuple[str | None, Mapping[str, Any]]:
+    fname = filename.lower()
+    for preset_name, meta in models.items():
+        patterns = meta.get("gguf_filename_patterns") or []
+        if any(fnmatch.fnmatch(fname, str(pat).lower()) for pat in patterns):
+            return preset_name, meta
+    return None, {}
+
+
+def _match_preset_for_tag(tag: str, models: Mapping[str, Mapping[str, Any]]) -> tuple[str | None, Mapping[str, Any]]:
+    tl = tag.lower()
+    for preset_name, meta in models.items():
+        om = str(meta.get("ollama_model") or "").lower()
+        if om and (tl == om or tl == f"{om}:latest"):
+            return preset_name, meta
+        patterns = meta.get("ollama_tag_patterns") or []
+        if any(fnmatch.fnmatch(tl, str(pat).lower()) for pat in patterns):
+            return preset_name, meta
+    return None, {}
+
+
+@dataclass(frozen=True)
+class ResolvedCortexModel:
+    """Result of resolving a preset name, local `.gguf` file, or Ollama tag through `cortex_models.yaml`."""
+
+    config: OllamaConfig
+    cerebellum_device: str = "cpu"
+    preset: str | None = None
+    source_gguf: str | None = None
+
+
+def resolve_cortex_model(
+    model_spec: str,
+    *,
+    registry_path: str | Path | None = None,
+    client: OllamaClient | None = None,
+    strict_allowlist: bool = False,
+    overrides: Mapping[str, Any] | None = None,
+    register_gguf: bool = True,
+) -> ResolvedCortexModel:
+    """Resolve a Cortex model spec without baking model identity into `OllamaCortex`.
+
+    Accepts:
+      1. A preset key in `configs/cortex_models.yaml` (e.g. `qwen-27b`, `gemma4-26b-a4b`)
+      2. A local downloaded `.gguf` file path (auto-imported into Ollama when `register_gguf=True`)
+      3. An Ollama model tag (e.g. `gemma4:26b`, `qwen3.8:27b-q4_K_M`)
+    """
+    spec = str(model_spec).strip()
+    if not spec:
+        raise ValueError("model_spec must be a non-empty preset name, .gguf path, or Ollama tag")
+
+    reg = load_cortex_registry(registry_path)
+    defaults: dict[str, Any] = dict(reg["defaults"])
+    models: dict[str, dict[str, Any]] = dict(reg["models"])
+
+    preset_name: str | None = None
+    preset_meta: Mapping[str, Any] = {}
+    gguf_file: Path | None = None
+    ollama_tag: str | None = None
+
+    spec_path = Path(spec).expanduser()
+    looks_like_gguf = spec.lower().endswith(".gguf") or (spec_path.is_file() and spec_path.suffix.lower() == ".gguf")
+
+    if spec in models:
+        preset_name = spec
+        preset_meta = models[spec]
+        if preset_meta.get("gguf_path"):
+            gguf_file = Path(str(preset_meta["gguf_path"])).expanduser().resolve()
+        else:
+            ollama_tag = str(preset_meta.get("ollama_model") or "").strip()
+            if not ollama_tag:
+                raise ValueError(f"preset {spec!r} defines neither `ollama_model` nor `gguf_path`")
+    elif looks_like_gguf:
+        gguf_file = spec_path.resolve()
+        if not gguf_file.is_file():
+            raise FileNotFoundError(f"GGUF model file not found: {gguf_file}")
+        preset_name, preset_meta = _match_preset_for_gguf(gguf_file.name, models)
+        if strict_allowlist and preset_name is None:
+            allowed_pats = [
+                p for m in models.values() for p in (m.get("gguf_filename_patterns") or [])
+            ]
+            raise ValueError(
+                f"GGUF file {gguf_file.name!r} is not in the Cortex allow-list ({reg.get('path')}); "
+                f"allowed filename patterns: {allowed_pats}"
+            )
+    else:
+        ollama_tag = spec
+        preset_name, preset_meta = _match_preset_for_tag(spec, models)
+        if strict_allowlist and preset_name is None:
+            allowed_presets = sorted(models.keys())
+            raise ValueError(
+                f"Ollama model {spec!r} is not in the Cortex allow-list ({reg.get('path')}); "
+                f"allowed presets: {allowed_presets}"
+            )
+
+    # Merge config: defaults -> preset_meta -> explicit overrides
+    merged: dict[str, Any] = {}
+    for src in (defaults, preset_meta, overrides or {}):
+        for k, v in src.items():
+            if k in _OLLAMA_CFG_KEYS and v is not None:
+                merged[k] = v
+            elif k == "think" and k in src:
+                # Preserve explicit `think: None` override cleanly
+                merged[k] = v
+
+    cerebellum_device = str(
+        (overrides or {}).get("cerebellum_device")
+        or preset_meta.get("cerebellum_device")
+        or defaults.get("cerebellum_device")
+        or "cpu"
+    )
+
+    if gguf_file is not None:
+        if register_gguf:
+            active_client = client or OllamaClient(merged.get("base_url"))
+            ollama_tag = active_client.ensure_gguf_model(gguf_file)
+        else:
+            ollama_tag = gguf_model_tag(gguf_file)
+
+    assert ollama_tag is not None
+    cfg = OllamaConfig(
+        model=ollama_tag,
+        preset=preset_name,
+        source_gguf=str(gguf_file) if gguf_file is not None else None,
+        **merged,
+    )
+    return ResolvedCortexModel(
+        config=cfg,
+        cerebellum_device=cerebellum_device,
+        preset=preset_name,
+        source_gguf=str(gguf_file) if gguf_file is not None else None,
+    )

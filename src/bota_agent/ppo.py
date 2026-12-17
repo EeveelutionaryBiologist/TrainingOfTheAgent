@@ -221,32 +221,53 @@ def load_two_layer_policy(
 def load_llm_two_layer_policy(
     path: str | Path,
     *,
-    model: str = "qwen3:8b",
+    model: str = "gemma4-26b-a4b",
+    registry_path: str | Path | None = None,
+    strict_allowlist: bool = False,
     base_url: str | None = None,
-    think: bool | None = False,
-    include_room_map: bool = True,
-    include_floor_map: bool = True,
+    think: bool | None = None,
+    include_room_map: bool | None = None,
+    include_floor_map: bool | None = None,
     device: str | torch.device | None = None,
     deterministic: bool = False,
     seed: int = 0,
     vram_headroom_gb: float = 4.0,
+    register_gguf: bool = True,
 ) -> TwoLayerPolicy:
-    """Load a saved `.pt` `Cerebellum` checkpoint wrapped in `TwoLayerPolicy(..., OllamaCortex)`."""
-    from .llm_cortex import OllamaClient, OllamaConfig, OllamaCortex
+    """Load a saved `.pt` `Cerebellum` checkpoint wrapped in `TwoLayerPolicy(..., OllamaCortex)`.
 
-    dev = configure_device(device, vram_headroom_gb=vram_headroom_gb)
+    `model` can be a preset in `configs/cortex_models.yaml`, a local downloaded `.gguf` path,
+    or any Ollama tag. Defaults `Cerebellum` to CPU (from registry `cerebellum_device: "cpu"`)
+    so heavy 26B-27B models get 100% of GPU VRAM headroom.
+    """
+    from .llm_cortex import OllamaClient, OllamaCortex, resolve_cortex_model
+
+    overrides: dict[str, Any] = {}
+    if base_url is not None:
+        overrides["base_url"] = base_url
+    if think is not None:
+        overrides["think"] = think
+    if include_room_map is not None:
+        overrides["include_room_map"] = include_room_map
+    if include_floor_map is not None:
+        overrides["include_floor_map"] = include_floor_map
+
+    resolved = resolve_cortex_model(
+        model,
+        registry_path=registry_path,
+        strict_allowlist=strict_allowlist,
+        overrides=overrides,
+        register_gguf=register_gguf,
+    )
+    o_cfg = resolved.config
+    target_device = device if device is not None else resolved.cerebellum_device
+    dev = configure_device(target_device, vram_headroom_gb=vram_headroom_gb)
     ckpt = load_checkpoint(path, device=dev)
     net = ControlNet(ModelConfig(**ckpt["model_cfg"]))
     net.load_state_dict(ckpt["model_state"])
-    o_cfg = OllamaConfig(
-        model=model,
-        base_url=base_url,
-        think=think,
-        include_room_map=include_room_map,
-        include_floor_map=include_floor_map,
-    )
     shared_client = OllamaClient(o_cfg.resolved_base_url())
-    label = f"ollama:{Path(path).stem}:{model}" + (":det" if deterministic else "")
+    model_label = resolved.preset or o_cfg.model
+    label = f"ollama:{Path(path).stem}:{model_label}" + (":det" if deterministic else "")
     return TwoLayerPolicy(
         net,
         lambda: OllamaCortex(o_cfg, client=shared_client),
@@ -255,7 +276,7 @@ def load_llm_two_layer_policy(
         seed=seed,
         name=label,
         checkpoint=str(path),
-        cortex_meta={"backend": "ollama", **o_cfg.to_dict()},
+        cortex_meta={"backend": "ollama", "cerebellum_device": str(dev), **o_cfg.to_dict()},
     )
 
 

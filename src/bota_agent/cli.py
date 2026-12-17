@@ -36,9 +36,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
     suite = load_suite(args.suite, episodes=args.episodes)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     base = Path(args.out) / suite.name / stamp
+    cortex_opts: dict[str, Any] = {}
+    if getattr(args, "cortex_registry", None):
+        cortex_opts["registry_path"] = args.cortex_registry
+    if getattr(args, "cortex_strict", False):
+        cortex_opts["strict_allowlist"] = True
+    if getattr(args, "cortex_base_url", None):
+        cortex_opts["base_url"] = args.cortex_base_url
+    if getattr(args, "cortex_think", "auto") != "auto":
+        cortex_opts["think"] = args.cortex_think == "on"
+    if getattr(args, "cerebellum_device", None):
+        cortex_opts["device"] = args.cerebellum_device
+
     rows = []
     for spec in args.policy:
-        policy = make_policy(spec, seed=args.seed)
+        policy = make_policy(spec, seed=args.seed, cortex_options=cortex_opts or None)
         out = base / _label(spec)
         bar = tqdm(
             total=len(suite.seeds),
@@ -144,6 +156,45 @@ def cmd_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cortex(args: argparse.Namespace) -> int:
+    from .llm_cortex import OllamaClient, load_cortex_registry, resolve_cortex_model
+
+    if args.cortex_cmd == "list":
+        reg = load_cortex_registry(args.registry)
+        print(f"Cortex registry: {reg.get('path', '(default)')}")
+        print(f"Defaults: cerebellum_device={reg['defaults'].get('cerebellum_device', 'cpu')}, "
+              f"think={reg['defaults'].get('think')}, num_ctx={reg['defaults'].get('num_ctx')}")
+        print("\nAllow-listed presets:")
+        for name, meta in reg["models"].items():
+            target = meta.get("gguf_path") or meta.get("ollama_model") or "-"
+            pats = ", ".join(meta.get("gguf_filename_patterns") or [])
+            print(f"  {name:18s} -> {target:26s}  gguf=[{pats}]")
+            if meta.get("notes"):
+                print(f"                     {meta['notes']}")
+        client = OllamaClient(args.base_url or reg["defaults"].get("base_url"))
+        if client.is_alive():
+            pulled = client.list_models()
+            print(f"\nLive Ollama ({client.base_url}): {len(pulled)} model(s) pulled")
+            for m in pulled:
+                print(f"  - {m}")
+        else:
+            print(f"\nLive Ollama ({client.base_url}): not reachable (start with `ollama serve`)")
+        return 0
+
+    if args.cortex_cmd == "import":
+        res = resolve_cortex_model(
+            args.gguf,
+            registry_path=args.registry,
+            strict_allowlist=args.strict,
+            overrides={"base_url": args.base_url} if args.base_url else None,
+            register_gguf=True,
+        )
+        print(f"Registered GGUF -> Ollama tag: {res.config.model} (preset={res.preset or 'custom'})")
+        return 0
+
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="bota-agent", description="Policies and evaluation for The Binding of the Agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -154,7 +205,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("eval", help="run policies on an evaluation suite and compare them")
     p.add_argument("--suite", default="single_bug", help="suite name in evals/ or path to a JSON file")
     p.add_argument("--policy", nargs="+", default=["null", "uniform", "sticky:8"],
-                   help="policies to evaluate: null, uniform, sticky[:hold], untrained[:core], ckpt:<path>[:det]")
+                   help="policies: null, uniform, sticky[:hold], untrained[:core], ckpt:<path>[:det], two_layer:<path>[:det], ollama:<ckpt>:<preset|tag|path.gguf>[:det]")
+    p.add_argument("--cortex-registry", default=None, help="path to cortex_models.yaml allow-list registry")
+    p.add_argument("--cortex-strict", action="store_true", help="require ollama tags / .gguf files to match the allow-list")
+    p.add_argument("--cortex-think", choices=("auto", "on", "off"), default="auto", help="override Ollama `think` mode for LLM Cortex")
+    p.add_argument("--cortex-base-url", default=None, help="override Ollama server URL (default: $OLLAMA_HOST or http://localhost:11434)")
+    p.add_argument("--cerebellum-device", default=None, help="override Cerebellum device for ollama policies (default: cpu from registry)")
     p.add_argument("--episodes", type=int, default=None, help="only the first N seeds of the suite")
     p.add_argument("--envs", type=int, default=32)
     p.add_argument("--workers", type=int, default=None)
@@ -206,6 +262,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--eval-det", action="store_true", help="use deterministic (argmax) decoding during eval")
     p.add_argument("--no-progress", action="store_true", help="disable tqdm progress bars")
     p.set_defaults(fn=cmd_train)
+
+    pc = sub.add_parser("cortex", help="inspect allow-listed Cortex LLM presets or import a local .gguf into Ollama")
+    csub = pc.add_subparsers(dest="cortex_cmd", required=True)
+    pcl = csub.add_parser("list", help="show allow-listed presets and live Ollama models")
+    pcl.add_argument("--registry", default=None, help="path to cortex_models.yaml")
+    pcl.add_argument("--base-url", default=None, help="Ollama server URL")
+    pci = csub.add_parser("import", help="register a downloaded .gguf model file with Ollama")
+    pci.add_argument("gguf", help="path to local .gguf file")
+    pci.add_argument("--registry", default=None, help="path to cortex_models.yaml")
+    pci.add_argument("--base-url", default=None, help="Ollama server URL")
+    pci.add_argument("--strict", action="store_true", help="enforce filename match against allow-list")
+    pc.set_defaults(fn=cmd_cortex)
 
     args = ap.parse_args(argv)
     return args.fn(args)
