@@ -981,11 +981,89 @@ and utility modes:
    and `STALLED`), `AlgorithmicCortex` v1 (BFS over fair floor graph + stall skip memory), and `TwoLayerPolicy`
    for `bota_agent.evaluate()`. Verified **4/4 unit/integration tests** + **25/25 unmodified Floor-1 stress runs**
    reaching `floor_exit` (25/25 visited Treasure Room first; **median 22.0 `Cortex` calls/floor**, range 14–33).
-3. **Goal-Conditioned `Cerebellum` (`goal1_v1`):** Wire `intent_dim > 0` (and target tile channel in `GridEncoder`),
-   warm-start from `checkpoints/goal0c_v4_obs_v3.pt`, and train a mixed `COMBAT` (`goal0c` + `stakeholder` + `hallucination`)
-   + `GOTO_POINT` (cleared & contested obstacle rooms) curriculum.
-4. **Goal 1 Evaluation (`evals/full_run_floor1.json`):** Benchmark `Cerebellum + Cortex v1` vs. random/untrained baselines
-   on 500 unmodified Floor-1 seeds → then drop in **Local LLM `Cortex v2`** behind the exact same interface!
+3. ~~**Goal-Conditioned `Cerebellum` (`goal1_v1`):**~~ **Done (Entry 14, `checkpoints/goal1_v1_obs_v5.pt`).**
+4. **Goal 1 Polish & Local LLM `Cortex v2`:** Diagnose remaining Floor-1 timeouts/deaths to push `full_run_floor1` higher (13.8% → 50%+), and plug in **Local LLM `Cortex v2`** behind the exact same `Cortex` interface!
+
+---
+
+## Entry 14 — 2026-12-13: Goal 1 Achieved (`goal1_v1_obs_v5.pt`) — First Unmodified Floor-1 Clears (69 / 500, 13.8%)!
+
+### Implementation & Warm-Start (`model.py`, `tasks.py`, `ppo.py`, `policy.py`)
+
+- **Goal-conditioned `Cerebellum` (`805,403` params, `obs_v5`):**
+  - Added `goal_dim = 9` (`Intent` vector in `SelfEncoder`) + `use_goal_grid = True` (1-channel `9×15` target-tile map in `GridEncoder`).
+  - Implemented `load_state_dict_compat()` for **shape-expanding zero-init warm-start** from `checkpoints/goal0c_v4_obs_v3.pt` (`self_enc.net.0`: `105 → 114`, `grid_enc.conv.0`: `19 → 20`, `sprite_emb`: `27 → 38`), verified bit-exact step-0 `COMBAT` equivalence.
+  - Built 6-bucket **`Goal1CerebellumTask`**: `[room+hallucination, monolith, stakeholder, stakeholder_scaffold, cleared_nav(multi-waypoint + open doors), contested_nav(GOTO_POINT -> COMBAT)]` with weighted shortest-path tile BFS potential (`floor/door = 1`, `spikes = 6`) so navigation has zero local minima around rocks/pits/spikes.
+  - Added `two_layer:<ckpt>[:det]` CLI spec (`TwoLayerPolicy(ControlNet, AlgorithmicCortex)`) and auto-wrapped `full_run` suites during periodic PPO evals.
+
+### Stage 1 (`goal1_cerebellum_v1`, 4M dec) & The Door-Crossing HP-Potential Cliff
+
+- **Result (`u0280`, n=200):** **`boss_stakeholder` 99.5%** (solved immediately from scratch!), `ranged_enemies` **100.0%**, `mixed_room` **99.0%**, `boss_monolith` 69.5%, interior `GOTO_POINT` **20/20 (100%)** — yet `full_run_floor1` was **0.0%** (door exits `4/18`, hovering at `median_min_dist = 51.8 px` right outside open doors!).
+- **Root cause found:** In cleared Bucket-4 rooms (`enemy_hp = 0`), `BaseCombatTask` latched `_init_hp = 1.0`. Stepping across an open door into a populated Floor-1 room (`enemy_hp ≈ 30`) caused `Phi_hp = 1 - 30/1.0 = -29.0`, firing a **`-30.0` potential cliff** (7.5× worse than death!). PPO rationally stopped ~52 px short of every door.
+- **Fix:** Re-latched `_init_hp` and `_prev_phi` whenever `enemy_hp` transitions `0 → >0` (`entered_combat`), added `+3.5` targeted door-crossing bonus (`door_prob = 0.60`), and rewarded clearing combat rooms entered from Bucket 4 (verified `+3.499` on live door crossing into a 3-enemy room).
+
+### Stage 2 (`goal1_cerebellum_v2`, 2.5M dec, 17m 04s) — Goal 1 Breakthrough
+
+Warm-started from `goal1_cerebellum_v1/checkpoints/latest.pt` (`configs/goal1_cerebellum_v2.yaml`, `weights = [0.16, 0.22, 0.14, 0.04, 0.30, 0.14]`):
+
+| Update (Decisions) | `full_run_floor1` (2L) | `boss_stakeholder` | `boss_monolith` | `mixed_room` | `ranged_enemies` |
+|---|---:|---:|---:|---:|---:|
+| `u0035` (`500k`, n=50) | 0.0% | 100.0% | 50.0% | 96.0% | 98.0% |
+| `u0070` (`1.00M`, n=50) | 0.0% | 100.0% | 36.0% | 92.0% | 100.0% |
+| `u0105` (`1.50M`, n=50) | 2.0% | 100.0% | 68.0% | 96.0% | 100.0% |
+| `u0140` (`2.00M`, n=50) | 8.0% | 100.0% | 84.0% | 96.0% | 98.0% |
+| **`u0175` (`2.50M`, n=200)** | **16.5%** (33/200) | **100.0%** | **92.0%** | **98.5%** | **98.5%** |
+
+Exported compact weights-only milestone checkpoint to **`checkpoints/goal1_v1_obs_v5.pt`** (`3.26 MB`).
+
+### Official 500-Seed Goal 1 Evaluation (`evals/full_run_floor1.json`, `runs/eval/goal1_v1`)
+
+| Policy (500 seeds, fair `obs_v5`) | `floor_exit` Win % (95% CI) | Boss Kill % | Death % | Timeout % | Med Win | Dmg In | Kills / ep |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `null` | 0.0% [0.0–0.8] | 0.0% | 0.0% | 100.0% | — | 0.00 | 0.00 |
+| `uniform` | 0.0% [0.0–0.8] | 0.0% | 58.6% | 41.4% | — | 4.55 | 1.40 |
+| `sticky:8` | 0.0% [0.0–0.8] | 0.0% | 95.2% | 4.8% | — | 5.87 | 1.99 |
+| **`two_layer:goal1_v1_obs_v5.pt`** | **13.8%** [11.1–17.1] (69/500) | **15.6%** (78/500) | 40.8% | 45.4% | **103.6 s** | 5.13 | **15.89** |
+
+### Key Takeaways & Next Levers
+
+1. **Goal 1 (`REQUIREMENTS.md §2`: beat Floor 1 once — kill the floor boss and take the trapdoor under fair observation) is decisively achieved** on 69 of 500 held-out unmodified Floor-1 seeds (**103.6 s** median clear, 0 faults / 0 unreviewed across 2,000 episodes; **88.5%** of boss kills successfully take the trapdoor; includes clean full-floor recordings like `EVAL-F1-0000.json` in 110.5 s and `EVAL-F1-0008.json` in 93.0 s!).
+2. **Clear headroom to push Floor-1 win rate much higher:** `full_run_floor1` was still doubling every 35 updates (`2% → 8% → 16.5%`) when `v2` ended. The remaining failures split cleanly into **45.4% timeouts** (unfinished door-crossing / shop-bump / obstacle loops) and **40.8% deaths** (cumulative chip damage across ~8 rooms before reaching the boss — where stronger healing/Treasure-Room itemization and longer `v3` polish will pay off hugely).
+3. **Ready for two exciting parallel/sequential paths:**
+   - **Path A:** Quick `goal1_cerebellum_v3` polish (longer door-exit & low-HP combat training + fixing any Shop/corner-hang quirks observed in replays) to drive `full_run_floor1` toward 50–70%+.
+   - **Path B:** Plug **Local LLM `Cortex v2`** directly behind the `Cortex` interface (`HippocampusSnapshot.to_json_dict()` → `CortexDecision(Intent, notes)`) and compare LLM vs. `AlgorithmicCortex` head-to-head on the exact same `Cerebellum`!
+
+---
+
+## Entry 15 — 2026-12-15: `goal1_cerebellum_v3` Refinement (`goal1_v2_obs_v5.pt`) — 26.2% Boss Kills, 18.6% Floor-1 Clears & `active_emb` OOD Discovery
+
+### Targeted Diagnosis & Refinements (`configs/goal1_cerebellum_v3.yaml`)
+
+Diagnostic tracing of `goal1_v1_obs_v5.pt` on `EVAL-F1-0001..0010` revealed:
+1. **Door exits on clean/medium rooms were already 100%** (54/54 across `empty`, `pillars`, `pit_lanes`), *but* C-shaped bunker/vault pockets (e.g. `EVAL-F1-0006` `bunkers` right in front of the left door) trapped straight-line navigation; also fixed a 1-line `Hippocampus` bug where leaving a Treasure Room propagated `icon="treasure"` back onto the adjacent normal room (`hippocampus.py`).
+2. **Deaths were almost all cumulative chip damage across 5–6 normal Floor-1 rooms** before reaching the boss.
+
+**`goal1_cerebellum_v3` setup:** Warm-started from `checkpoints/goal1_v1_obs_v5.pt`, `3,000,000` decisions / 210 updates (19m 13s, ~7.0k dec/s), `weights = [0.26, 0.16, 0.12, 0.02, 0.30, 0.14]`, 50% `MAZE_NAV_LAYOUTS` + `door_prob = 0.65` + `nav_potential = 2.5`, and **`Reward v4`** (`damage_taken_penalty: 0.4 → 0.6`, `clean_hp_bonus: 1.2 → 1.8`). Exported weights-only milestone checkpoint to **`checkpoints/goal1_v2_obs_v5.pt`** (`3.26 MB`).
+
+### Final Results (`u0210` Multi-Suite n=200 + Official 500-Seed `full_run_floor1`)
+
+- **Combat suites (n=200 each):** **`boss_stakeholder` 100.0%**, **`boss_monolith` 98.0%** (new all-time high, surpassing Goal 0's 97.4%!), **`ranged_enemies` 100.0%**, **`mixed_room` 99.0%**.
+
+| Policy (`evals/full_run_floor1.json`, 500 seeds) | `floor_exit` Win % (95% CI) | Boss Kill % | Death % | Timeout % | Med Win | Kills / ep | Dmg Out / ep |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baselines (`null` / `uniform` / `sticky:8`) | 0.0% [0.0–0.8] | 0.0% | 0–95.2% | 4.8–100% | — | 0.0–2.0 | — |
+| `two_layer:goal1_v1_obs_v5.pt` (`v2`) | 13.8% [11.1–17.1] (69/500) | 15.6% (78/500) | 40.8% | 45.4% | 103.6 s | 15.89 | 206.3 |
+| **`two_layer:goal1_v2_obs_v5.pt` (`v3`)** | **18.6%** [15.4–22.2] (**93/500**, 1 hitless) | **26.2%** (**131/500**) | 49.0% | **32.4%** | **105.4 s** | **18.05** | **257.6** |
+
+### Key Scientific Discovery: Untrained `active_emb` OOD Trap
+
+Inspecting the **38 boss kills that failed to take the trapdoor** (`131 boss_kills → 93 floor_exit`, e.g., `u0210` `EVAL-F1-0005` `denied=5681`, `EVAL-F1-0113` `denied=4899`, `EVAL-F1-0114` `denied=5044`) revealed a crisp OOD failure mode:
+- None of the Goal 0 or Goal 1 training tasks ever equipped the player with one of the 5 **active items** (`regenerate_response`, `stop_generating`, `rm_rf`, `compact`, `ctrl_z`).
+- Consequently, `SelfEncoder.active_emb(1..5)` remained at random `N(0, 1)` init weights! Whenever `AlgorithmicCortex` picked up an active item from a Treasure or Boss pedestal, that untrained embedding pushed `Cerebellum` out-of-distribution (corner-stalling and spamming `active = 1`).
+- **Actionable fix for future `Cerebellum` passes:** Randomly equip active items during training (or zero-init `active_emb(1..5)` before fine-tuning).
+- **Recordings (`runs/eval/goal1_v2/full_run_floor1/20261215-095033/.../recordings/`):** Includes 5 full Floor-1 clears in the first 20 seeds (`EVAL-F1-0005`, `0008` in 78.1 s, `0009` in 90.6 s, `0016` with only **1 half-heart taken**, `0019` in 76.8 s).
+
+
 
 
 
