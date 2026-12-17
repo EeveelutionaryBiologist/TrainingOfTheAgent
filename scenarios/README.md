@@ -82,6 +82,7 @@ Notes, not part of the scenario (`load_scenario` drops them):
 |---|---|---|---|
 | [`boss_infinite_loop`](boss_infinite_loop.json) | test_room | v5 | The Infinite Loop, floor 2's worm boss, in special_pillars; ends when it is beaten. Pattern: unseen boss carryover (reviewed in v4). |
 | [`boss_monolith`](boss_monolith.json) | test_room | v5 | The Monolith, floor 1's boss, in an open arena; ends when it is beaten. Pattern: boss room (reviewed in v3). |
+| [`boss_stakeholder`](boss_stakeholder.json) | test_room | v5 | The Stakeholder, floor 1's second boss, in special_pillars; ends when it is beaten. Pattern: boss room (reviewed in v5). |
 | [`bug_swarm`](bug_swarm.json) | test_room | v5 | Five Bugs around four rocks. Pattern: one enemy id with a count, a layout id from the game. |
 | [`custom_arena`](custom_arena.json) | test_room | v5 | A hand-drawn room with pits, spikes and rocks, and four spawn points. Pattern: your own layout rows. |
 | [`deep_floor_left`](deep_floor_left.json) | test_room | v5 | Three Bugs on floor 4, entered through the start room's left door. Pattern: depth and door (a seed without a usable left door is skipped for another). |
