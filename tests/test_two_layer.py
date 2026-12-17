@@ -258,3 +258,69 @@ def test_two_layer_policy_evaluates_layout_invariantly():
 
     # Confirm full_run_floor1 suite loads and starts cleanly under obs_v5
     assert suite.name == "full_run_floor1" and suite.success == ("floor_exit",)
+
+
+def test_warm_start_compat_preserves_exact_step0_combat_outputs():
+    """Expanding a v3 checkpoint into obs_v5 + goal_dim=9 + use_goal_grid=True must be bit-exact at step 0."""
+    from bota_agent.model import load_state_dict_compat, obs_to_torch
+
+    torch.manual_seed(0)
+    old_net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v3"), goal_dim=0, use_goal_grid=False))
+    old_net.eval()
+
+    new_net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5"), goal_dim=INTENT_DIM, use_goal_grid=True))
+    expanded = load_state_dict_compat(new_net, old_net.state_dict())
+    new_net.eval()
+    assert len(expanded) == 3
+
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=("bug",), layout="pillars")), frame_skip=4)
+    try:
+        obs, _ = env.reset(seed=0)
+        b_obs = {k: v[None] for k, v in obs.items()}
+        t_obs = obs_to_torch(b_obs, torch.device("cpu"))
+        goal = torch.tensor([[1.0] + [0.0] * (INTENT_DIM - 1)], dtype=torch.float32)
+        ggrid = torch.zeros((1, 9, 15), dtype=torch.float32)
+        with torch.no_grad():
+            l_old, v_old, h_old = old_net.forward_step(t_obs, None)
+            l_new, v_new, h_new = new_net.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+        for lo, ln in zip(l_old, l_new):
+            assert torch.allclose(lo, ln, atol=1e-5)
+        assert torch.allclose(v_old, v_new, atol=1e-5)
+        assert h_old is not None and h_new is not None and torch.allclose(h_old, h_new, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_goal1_cerebellum_ppo_smoke(tmp_path):
+    """Verify Goal1CerebellumTask + goal_dim=9 + use_goal_grid=True + warm-start runs cleanly in train_ppo."""
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.ppo import PPOConfig, train_ppo
+    from bota_agent.tasks import RewardConfig
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal1_cerebellum_v1.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and mod_y.goal_dim == INTENT_DIM and mod_y.use_goal_grid is True
+    assert ppo_y.task == "goal1_cerebellum" and rew_y.timeout_penalty == 3.0
+
+    ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "goal0c_v4_obs_v3.pt"
+    ppo_cfg = PPOConfig(
+        task="goal1_cerebellum",
+        num_envs=8,
+        workers=2,
+        total_decisions=256,
+        rollout_steps=32,
+        seq_len=16,
+        update_epochs=1,
+        num_minibatches=2,
+        out_dir=str(tmp_path),
+        run_name="g1_smoke",
+        init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
+        save_every_updates=1,
+        eval_every_updates=0,
+        eval_suites=(),
+        progress_bar=False,
+    )
+    run_dir = train_ppo(ppo_cfg=ppo_cfg, model_cfg=mod_y, reward_cfg=RewardConfig(version=3, gamma=0.996, boss_hp_potential=4.0, timeout_penalty=3.0))
+    assert (run_dir / "checkpoints" / "latest.pt").is_file()
+    assert (run_dir / "metrics.jsonl").is_file()

@@ -8,14 +8,17 @@ See `docs/LAB_NOTEBOOK.md` (Entry 13) for the locked schema and wakeup specifica
 """
 from __future__ import annotations
 
+import json
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .intent import DOOR_STEP, Intent, IntentMode, OPPOSITE_DIR
+from .intent import DOOR_STEP, GRID_COLS, GRID_ROWS, Intent, IntentMode, OPPOSITE_DIR, TILE_PX
 from .model import (
     H_BOSS_BAR,
     H_BOSS_RATIO,
@@ -60,6 +63,155 @@ MAP_CENTER_R, MAP_CENTER_C = 2, 3
 M_STATE, M_ICON, M_LINK_UP, M_LINK_RIGHT, M_LINK_DOWN, M_LINK_LEFT, M_SCAN, M_SCAN_EDGE = range(8)
 MAP_STATE_NAMES = ("none", "seen", "visited", "current")
 SPECIAL_DOOR_ICONS = frozenset({"boss", "treasure", "shop", "secret", "terms"})
+
+# Exact tile-grid mapping for `obs_v5` `vocab.tile_classes`:
+# 0:floor, 1:wall, 2:rock, 3:block, 4:pit, 5:spikes, 6:door, 7:prop, 8:cactus
+TILE_ASCII = (".", "#", "R", "B", "~", "^", "D", "p", "C")
+DOOR_TILE_CR: dict[str, tuple[int, int]] = {
+    "up": (7, 0),
+    "right": (14, 4),
+    "down": (7, 8),
+    "left": (0, 4),
+}
+ROOM_ASCII_LEGEND = (
+    ".=floor #=wall R=rock B=block ~=pit ^=spikes "
+    "D=open_door L=locked_door X=closed_door p=prop C=cactus "
+    "@=player E=enemy T=trapdoor *=pedestal $=pickup"
+)
+FLOOR_ASCII_LEGEND = "@=current B=boss T=treasure $=shop ?=unvisited .=cleared !=uncleared"
+
+
+def px_to_tile(x: float, y: float) -> tuple[int, int]:
+    """Convert room pixel coordinates `(x, y)` to `(col, row)` in `[0..14] x [0..8]`."""
+    col = int(np.clip(float(x) // TILE_PX, 0, GRID_COLS - 1))
+    row = int(np.clip(float(y) // TILE_PX, 0, GRID_ROWS - 1))
+    return col, row
+
+
+def tile_to_px(col: int, row: int) -> tuple[float, float]:
+    """Convert tile `(col, row)` to its room pixel center `(x, y)`."""
+    c = int(np.clip(col, 0, GRID_COLS - 1))
+    r = int(np.clip(row, 0, GRID_ROWS - 1))
+    return (c + 0.5) * TILE_PX, (r + 0.5) * TILE_PX
+
+
+def render_room_ascii(
+    tiles: np.ndarray | None,
+    *,
+    player_xy: tuple[float, float] | None = None,
+    doors: Mapping[str, Mapping[str, Any]] | None = None,
+    pickups: Sequence[Mapping[str, Any]] | None = None,
+    enemies: np.ndarray | None = None,
+    enemy_mask: np.ndarray | None = None,
+) -> str:
+    """Render the fair 9x15 room tile layout with dynamic entity overlays as compact ASCII.
+
+    Uses strictly fair `obs_v5` arrays (`tiles`, `doors`, `pickups`, `enemies`, `player`).
+    Includes a 2-line column ruler (`0..14`) and `r:` row prefixes (`0..8`) for direct `(col, row)` lookup.
+    """
+    if tiles is None or tiles.shape != (GRID_ROWS, GRID_COLS):
+        return ""
+    grid = [
+        [TILE_ASCII[int(t)] if 0 <= int(t) < len(TILE_ASCII) else "?" for t in tiles[r]]
+        for r in range(GRID_ROWS)
+    ]
+
+    # Mark visible door states cleanly on outer wall door tiles
+    if doors:
+        for d_name, (dc, dr) in DOOR_TILE_CR.items():
+            info = doors.get(d_name)
+            if not info or not info.get("present"):
+                continue
+            if info.get("locked"):
+                grid[dr][dc] = "L"
+            elif info.get("closed"):
+                grid[dr][dc] = "X"
+            else:
+                grid[dr][dc] = "D"
+
+    # Layer 1: floor pickups, pedestals, trapdoor
+    if pickups:
+        for pk in pickups:
+            c, r = px_to_tile(float(pk["x"]), float(pk["y"]))
+            ptype = pk.get("type", "")
+            if ptype == "trapdoor":
+                grid[r][c] = "T"
+            elif ptype == "pedestal" and pk.get("item_kind") not in (None, "", "empty"):
+                grid[r][c] = "*"
+            elif grid[r][c] not in ("T", "*"):
+                grid[r][c] = "$"
+
+    # Layer 2: visible enemies (fair `obs["enemies"]`)
+    if enemies is not None and enemy_mask is not None:
+        for i in range(len(enemy_mask)):
+            if not enemy_mask[i]:
+                continue
+            c, r = px_to_tile(float(enemies[i, 1]), float(enemies[i, 2]))
+            grid[r][c] = "E"
+
+    # Layer 3: player (top priority so `@` is never obscured)
+    if player_xy is not None:
+        pc, pr = px_to_tile(player_xy[0], player_xy[1])
+        grid[pr][pc] = "@"
+
+    lines = [
+        "             11111",
+        "   012345678901234",
+    ]
+    for r in range(GRID_ROWS):
+        lines.append(f"{r}: " + "".join(grid[r]))
+    return "\n".join(lines)
+
+
+def render_floor_ascii(
+    rooms: Mapping[tuple[int, int], RoomMemory],
+    current_room: tuple[int, int],
+) -> str:
+    """Render the fairly explored `Hippocampus` floor graph as a compact ASCII minimap."""
+    if not rooms:
+        return ""
+    xs = [c[0] for c in rooms]
+    ys = [c[1] for c in rooms]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+
+    def _cell_char(coord: tuple[int, int], rm: RoomMemory) -> str:
+        if coord == current_room:
+            return "@"
+        if rm.icon == "boss" or rm.scan == "boss":
+            return "B"
+        if rm.icon == "treasure":
+            return "T"
+        if rm.icon == "shop":
+            return "$"
+        if rm.state == "seen":
+            return "?"
+        return "." if rm.cleared else "!"
+
+    lines = [f"origin=({min_x},{min_y}) x→right y→down"]
+    for y in range(min_y, max_y + 1):
+        row_parts: list[str] = []
+        link_parts: list[str] = []
+        for x in range(min_x, max_x + 1):
+            rm = rooms.get((x, y))
+            if rm is not None:
+                row_parts.append(f"[{_cell_char((x, y), rm)}]")
+                has_right = bool(rm.links.get("right") and (x + 1, y) in rooms)
+                row_parts.append("-" if has_right else " ")
+                has_down = bool(rm.links.get("down") and (x, y + 1) in rooms)
+                link_parts.append(" | " if has_down else "   ")
+                link_parts.append(" ")
+            else:
+                row_parts.append("    ")
+                link_parts.append("    ")
+        lines.append("".join(row_parts).rstrip())
+        if y < max_y:
+            link_line = "".join(link_parts).rstrip()
+            if link_line.strip():
+                lines.append(link_line)
+            else:
+                lines.append("")
+    return "\n".join(lines)
 
 
 class WakeTrigger(str, Enum):
@@ -167,29 +319,41 @@ class HippocampusSnapshot:
     active_intent: Intent | None
     recent_history: tuple[DecisionRecord, ...]
     notes: str
+    room_ascii: str = ""
+    floor_ascii: str = ""
 
-    def to_json_dict(self) -> dict[str, Any]:
+    def to_json_dict(self, *, include_room_map: bool = True, include_floor_map: bool = True) -> dict[str, Any]:
         """Compact, LLM-friendly structured JSON dictionary (100% fair state)."""
+        floor_dict: dict[str, Any] = {
+            "depth": self.depth,
+            "clock_s": round(self.clock_s, 1),
+            "current_room": [self.current_room[0], self.current_room[1]],
+            "rooms": {
+                f"{gx},{gy}": rm.to_dict()
+                for (gx, gy), rm in sorted(self.rooms.items())
+            },
+        }
+        if include_floor_map and self.floor_ascii:
+            floor_dict["ascii_map"] = self.floor_ascii
+
+        room_dict: dict[str, Any] = {
+            "coord": [self.current_room[0], self.current_room[1]],
+            "enemies_total": self.current_enemies_total,
+            "boss_bar": dict(self.boss_bar) if self.boss_bar else None,
+            "pickups": [dict(p) for p in self.current_pickups],
+            "doors": self.rooms[self.current_room].to_dict().get("doors", {})
+            if self.current_room in self.rooms
+            else {},
+            "active_intent": self.active_intent.to_dict() if self.active_intent else None,
+        }
+        if include_room_map and self.room_ascii:
+            room_dict["grid_size"] = [GRID_COLS, GRID_ROWS]
+            room_dict["tile_px"] = int(TILE_PX)
+            room_dict["ascii_map"] = self.room_ascii
+
         return {
-            "floor": {
-                "depth": self.depth,
-                "clock_s": round(self.clock_s, 1),
-                "current_room": [self.current_room[0], self.current_room[1]],
-                "rooms": {
-                    f"{gx},{gy}": rm.to_dict()
-                    for (gx, gy), rm in sorted(self.rooms.items())
-                },
-            },
-            "room": {
-                "coord": [self.current_room[0], self.current_room[1]],
-                "enemies_total": self.current_enemies_total,
-                "boss_bar": dict(self.boss_bar) if self.boss_bar else None,
-                "pickups": [dict(p) for p in self.current_pickups],
-                "doors": self.rooms[self.current_room].to_dict().get("doors", {})
-                if self.current_room in self.rooms
-                else {},
-                "active_intent": self.active_intent.to_dict() if self.active_intent else None,
-            },
+            "floor": floor_dict,
+            "room": room_dict,
             "player": dict(self.player),
             "recent_history": [r.to_dict() for r in self.recent_history],
             "notes": self.notes,
@@ -202,6 +366,42 @@ def _vocab_lookup(names: Sequence[str], idx1: int) -> str:
     return ""
 
 
+_SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
+
+
+@lru_cache(maxsize=1)
+def load_item_catalog() -> dict[str, dict[str, Any]]:
+    """Load the frozen fair item text catalog (`schema/item_catalog.json`: name, tagline, desc, max_charge).
+
+    Contains strictly the strings rendered on pickup banners (`player.js`) and the pause screen (`screens.js`)
+    for the 50 passive + 5 active items in `BindingOfTheAgent v1.0` (§3.3 fair).
+    """
+    path = _SCHEMA_DIR / "item_catalog.json"
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    items = data.get("items", {})
+    return {str(k): dict(v) for k, v in items.items()}
+
+
+def _item_card(item_id: str, catalog: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Build a compact fair item descriptor `{id, name, tagline, desc}` from the static UI catalog."""
+    meta = catalog.get(item_id)
+    if not meta:
+        return {"id": item_id, "name": item_id}
+    card: dict[str, Any] = {
+        "id": item_id,
+        "name": str(meta.get("name") or item_id),
+    }
+    if meta.get("tagline"):
+        card["tagline"] = str(meta["tagline"])
+    if meta.get("desc"):
+        card["desc"] = str(meta["desc"])
+    if "max_charge" in meta:
+        card["max_charge"] = int(meta["max_charge"])
+    return card
+
+
 class Hippocampus:
     """Per-environment fair spatial & episodic memory tracker + `Cortex` wake-trigger detector."""
 
@@ -209,6 +409,7 @@ class Hippocampus:
         self,
         vocab: Mapping[str, Sequence[str]] | None = None,
         *,
+        item_catalog: Mapping[str, Mapping[str, Any]] | None = None,
         decisions_per_sec: float = 15.0,
         damage_spike_threshold: float = 2.0,
         stall_seconds: float = 5.0,
@@ -217,6 +418,11 @@ class Hippocampus:
         max_notes_chars: int = 512,
     ):
         self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v5")
+        self.item_catalog: dict[str, dict[str, Any]] = (
+            {str(k): dict(v) for k, v in item_catalog.items()}
+            if item_catalog is not None
+            else load_item_catalog()
+        )
         self.decisions_per_sec = float(decisions_per_sec)
         self.damage_spike_threshold = float(damage_spike_threshold)
         self.stall_decisions = max(1, int(round(stall_seconds * decisions_per_sec)))
@@ -251,6 +457,9 @@ class Hippocampus:
         self._best_dist: float = float("inf")
         self._last_progress_decision: int = 0
         self._target_seen_since_plan: bool = False
+        self._last_tiles: np.ndarray | None = None
+        self._last_enemies: np.ndarray | None = None
+        self._last_enemy_mask: np.ndarray | None = None
 
     def _ensure_room(self, coord: tuple[int, int]) -> RoomMemory:
         rm = self.rooms.get(coord)
@@ -301,10 +510,14 @@ class Hippocampus:
                 continue
             row = pickups_arr[i]
             t_name = _vocab_lookup(sprites, int(round(float(row[K_TYPE]))))
+            px_val = round(float(row[K_X]), 1)
+            py_val = round(float(row[K_Y]), 1)
+            tc, tr = px_to_tile(px_val, py_val)
             entry: dict[str, Any] = {
                 "type": t_name,
-                "x": round(float(row[K_X]), 1),
-                "y": round(float(row[K_Y]), 1),
+                "x": px_val,
+                "y": py_val,
+                "tile": [tc, tr],
                 "r": round(float(row[K_R]), 1),
             }
             price = int(round(float(row[K_PRICE])))
@@ -315,12 +528,18 @@ class Hippocampus:
             if has_ped_cols:
                 ik = int(round(float(row[K_ITEM_KIND])))
                 iid = int(round(float(row[K_ITEM_ID])))
-                if ik == 1:
-                    entry["item_kind"] = "passive"
-                    entry["item_name"] = _vocab_lookup(passives, iid)
-                elif ik == 2:
-                    entry["item_kind"] = "active"
-                    entry["item_name"] = _vocab_lookup(actives, iid)
+                if ik in (1, 2):
+                    slug = _vocab_lookup(passives if ik == 1 else actives, iid)
+                    card = _item_card(slug, self.item_catalog) if slug else {}
+                    entry["item_kind"] = "passive" if ik == 1 else "active"
+                    entry["item_id"] = slug
+                    entry["item_name"] = card.get("name", slug)
+                    if card.get("tagline"):
+                        entry["item_tagline"] = card["tagline"]
+                    if card.get("desc"):
+                        entry["item_desc"] = card["desc"]
+                    if "max_charge" in card:
+                        entry["item_max_charge"] = card["max_charge"]
                 elif t_name == "pedestal":
                     entry["item_kind"] = "empty"
             out.append(entry)
@@ -411,7 +630,7 @@ class Hippocampus:
             dx, dy = DOOR_STEP[d_name]
             nb = self._ensure_room((gx + dx, gy + dy))
             nb.links[OPPOSITE_DIR[d_name]] = True
-            if d_info["kind"] in SPECIAL_DOOR_ICONS and not nb.icon:
+            if d_info["kind"] in SPECIAL_DOOR_ICONS and cur.icon != d_info["kind"] and not nb.icon:
                 nb.icon = d_info["kind"]
 
     def _check_intent_completed(self, px: float, py: float, pickups: list[dict[str, Any]]) -> bool:
@@ -514,17 +733,17 @@ class Hippocampus:
         if hearts_vis:
             self._prev_eff_hp = eff_hp
 
-        # Passive items list (optional fair screen memory field)
-        held_items: list[str] = []
+        # Passive items list (fair screen memory: banner name/tagline + pause-screen description)
+        held_items: list[dict[str, Any]] = []
         if "items" in obs and "item_mask" in obs:
             passives = self.vocab["passive_items"]
             for i in range(len(obs["item_mask"])):
                 if obs["item_mask"][i]:
-                    nm = _vocab_lookup(passives, int(obs["items"][i]))
-                    if nm:
-                        held_items.append(nm)
+                    slug = _vocab_lookup(passives, int(obs["items"][i]))
+                    if slug:
+                        held_items.append(_item_card(slug, self.item_catalog))
 
-        active_name = _vocab_lookup(self.vocab["active_items"], int(round(float(pl[P_ACTIVE_ITEM])))) if active_vis else ""
+        active_slug = _vocab_lookup(self.vocab["active_items"], int(round(float(pl[P_ACTIVE_ITEM])))) if active_vis else ""
         active_max = float(pl[P_ACTIVE_MAX]) if active_vis else 0.0
         active_chg = float(pl[P_ACTIVE_CHG]) if active_vis else 0.0
 
@@ -540,9 +759,11 @@ class Hippocampus:
         else:
             self.boss_bar = None
 
+        pc, pr = px_to_tile(px, py)
         self.player_state = {
             "x": round(px, 1),
             "y": round(py, 1),
+            "tile": [pc, pr],
             "hearts_visible": hearts_vis,
             "health": hp,
             "max_health": max_hp,
@@ -559,9 +780,13 @@ class Hippocampus:
             self.player_state["damage"] = round(float(pl[P_DMG]), 2)
             self.player_state["fire_rate"] = round(float(pl[P_FIRE_RATE]), 2)
             self.player_state["speed"] = round(float(pl[P_SPEED]), 2)
-        if active_vis and active_name:
-            self.player_state["active_item"] = active_name
-            self.player_state["active_ready"] = active_max > 0 and active_chg >= active_max - 1e-4
+        if active_vis and active_slug:
+            active_card = _item_card(active_slug, self.item_catalog)
+            active_card["charge"] = int(round(active_chg))
+            active_card["max_charge"] = int(round(active_max)) if active_max > 0 else active_card.get("max_charge", 0)
+            active_card["ready"] = active_max > 0 and active_chg >= active_max - 1e-4
+            self.player_state["active_item"] = active_card
+            self.player_state["active_ready"] = active_card["ready"]
 
         # Ingest persistent map & room memory
         if hud[H_MINIMAP_VIS] > 0.5 and "minimap" in obs:
@@ -599,6 +824,9 @@ class Hippocampus:
         self._prev_xy = (px, py)
         self._prev_enemies_total = enemies_total
         self._prev_combat_closed = any_combat_closed
+        self._last_tiles = obs["tiles"].copy() if "tiles" in obs else None
+        self._last_enemies = obs["enemies"].copy() if "enemies" in obs else None
+        self._last_enemy_mask = obs["enemy_mask"].copy() if "enemy_mask" in obs else None
         return trigger
 
     def record_plan(self, intent: Intent, trigger: WakeTrigger, notes: str | None = None) -> None:
@@ -629,8 +857,21 @@ class Hippocampus:
             )
         )
 
-    def snapshot(self) -> HippocampusSnapshot:
+    def snapshot(self, *, include_ascii: bool = True) -> HippocampusSnapshot:
         """Create an immutable snapshot of all fair memory for `Cortex.plan(...)`."""
+        cur_rm = self.rooms.get(self.current_room)
+        room_ascii = ""
+        floor_ascii = ""
+        if include_ascii:
+            room_ascii = render_room_ascii(
+                self._last_tiles,
+                player_xy=self._prev_xy,
+                doors=cur_rm.doors if cur_rm is not None else None,
+                pickups=self.current_pickups,
+                enemies=self._last_enemies,
+                enemy_mask=self._last_enemy_mask,
+            )
+            floor_ascii = render_floor_ascii(self.rooms, self.current_room)
         return HippocampusSnapshot(
             depth=self.depth,
             clock_s=self.clock_s,
@@ -644,4 +885,6 @@ class Hippocampus:
             active_intent=self.active_intent,
             recent_history=tuple(self.recent_history),
             notes=self.notes,
+            room_ascii=room_ascii,
+            floor_ascii=floor_ascii,
         )

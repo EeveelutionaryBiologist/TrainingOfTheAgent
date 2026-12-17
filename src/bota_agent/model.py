@@ -97,7 +97,8 @@ class ModelConfig:
     use_self_attn: bool = False       # optional 1x masked self-attention across all entity tokens
     use_items: bool = False           # include passive `items[64]` bag in SelfEncoder
     fair_action_mask: bool = True     # mask impossible `push`/`active` taps from visible HUD fields
-    goal_dim: int = 0                 # future Progression-Layer goal vector hook (0 in Goal 0)
+    goal_dim: int = 0                 # Progression-Layer Intent vector dim (0 in Goal 0; 9 = INTENT_DIM in Goal 1)
+    use_goal_grid: bool = False       # append 1-channel 9x15 Intent target-tile map to GridEncoder
 
     # Dimensions
     d_self: int = 128
@@ -409,7 +410,7 @@ class GridEncoder(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.prop_classes = cfg.num_prop_kinds + 1
-        in_ch = cfg.num_tile_classes + self.prop_classes + 1 + 3   # 9 + 6 + 1 + 3 = 19
+        in_ch = cfg.num_tile_classes + self.prop_classes + 1 + 3 + (1 if cfg.use_goal_grid else 0)  # 19 or 20
 
         self.conv = nn.Sequential(
             nn.Conv2d(in_ch, 32, kernel_size=3, padding=1),
@@ -444,6 +445,7 @@ class GridEncoder(nn.Module):
         tile_prop: torch.Tensor,
         tile_damaged: torch.Tensor,
         player_xy: torch.Tensor,
+        goal_grid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns `(local_grid, global_grid)`, each `(B, d_grid)`."""
         b = tiles.shape[0]
@@ -462,7 +464,15 @@ class GridEncoder(nn.Module):
         dy = (self._gy.to(dtype) - py_tile) / ISO_TILE_SCALE
         r = torch.sqrt(dx * dx + dy * dy + 1e-6)
 
-        grid_in = torch.cat([t_oh, p_oh, dmg, dx, dy, r], dim=1)       # (B, 19, 9, 15)
+        parts = [t_oh, p_oh, dmg, dx, dy, r]
+        if self.cfg.use_goal_grid:
+            if goal_grid is not None:
+                gg = goal_grid.unsqueeze(1).to(dtype) if goal_grid.ndim == 3 else goal_grid.to(dtype)
+            else:
+                gg = player_xy.new_zeros((b, 1, GRID_ROWS, GRID_COLS), dtype=dtype)
+            parts.append(gg)
+
+        grid_in = torch.cat(parts, dim=1)                               # (B, 19 or 20, 9, 15)
         feat = self.conv(grid_in)                                       # (B, d_grid, 9, 15)
 
         # Bilinear sample at player's exact continuous room position (px, py).
@@ -730,7 +740,12 @@ class ControlNet(nn.Module):
         dev = device or next(self.parameters()).device
         return torch.zeros((1, batch_size, self.cfg.d_trunk), dtype=torch.float32, device=dev)
 
-    def encode(self, obs: Mapping[str, torch.Tensor], macro_goal: torch.Tensor | None = None) -> torch.Tensor:
+    def encode(
+        self,
+        obs: Mapping[str, torch.Tensor],
+        macro_goal: torch.Tensor | None = None,
+        goal_grid: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Encode a batch of observations `(B, ...)` into `fused` of shape `(B, d_trunk)`."""
         player = obs["player"]
         player_ctx = self.self_enc(
@@ -746,6 +761,7 @@ class ControlNet(nn.Module):
             tile_prop=obs["tile_prop"],
             tile_damaged=obs["tile_damaged"],
             player_xy=player[:, :2],
+            goal_grid=goal_grid,
         )
         ent_feat = self.entity_enc(
             player_kin=player[:, :4],
@@ -801,9 +817,10 @@ class ControlNet(nn.Module):
         obs: Mapping[str, torch.Tensor],
         hidden: torch.Tensor | None = None,
         macro_goal: torch.Tensor | None = None,
+        goal_grid: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor | None]:
         """Single-step forward pass for rollouts and evaluation: `(B, ...)` -> `(logits, value, next_h)`."""
-        fused = self.encode(obs, macro_goal=macro_goal)        # (B, 256)
+        fused = self.encode(obs, macro_goal=macro_goal, goal_grid=goal_grid)        # (B, 256)
         if self.cfg.core == "gru":
             assert self.gru is not None and self.gru_ln is not None
             if hidden is None:
@@ -825,6 +842,7 @@ class ControlNet(nn.Module):
         hidden0: torch.Tensor | None = None,
         resets_seq: torch.Tensor | None = None,
         macro_goal_seq: torch.Tensor | None = None,
+        goal_grid_seq: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor | None]:
         """Sequence-chunk forward pass for recurrent PPO updates: `(T, B, ...)` -> `(logits, values, h_last)`.
 
@@ -834,7 +852,8 @@ class ControlNet(nn.Module):
         t_steps, batch = obs_seq["player"].shape[:2]
         flat_obs = {k: v.reshape(t_steps * batch, *v.shape[2:]) for k, v in obs_seq.items()}
         flat_goal = macro_goal_seq.reshape(t_steps * batch, -1) if macro_goal_seq is not None else None
-        fused = self.encode(flat_obs, macro_goal=flat_goal).view(t_steps, batch, self.cfg.d_trunk)
+        flat_ggrid = goal_grid_seq.reshape(t_steps * batch, GRID_ROWS, GRID_COLS) if goal_grid_seq is not None else None
+        fused = self.encode(flat_obs, macro_goal=flat_goal, goal_grid=flat_ggrid).view(t_steps, batch, self.cfg.d_trunk)
 
         if self.cfg.core == "gru":
             assert self.gru is not None and self.gru_ln is not None
@@ -873,9 +892,11 @@ class ControlNet(nn.Module):
         obs: Mapping[str, torch.Tensor],
         hidden: torch.Tensor | None = None,
         deterministic: bool = False,
+        macro_goal: torch.Tensor | None = None,
+        goal_grid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Vectorized GPU rollout step -> `(actions [B,4], log_prob [B], entropy [B], value [B], next_h)`."""
-        logits, value, next_h = self.forward_step(obs, hidden)
+        logits, value, next_h = self.forward_step(obs, hidden, macro_goal=macro_goal, goal_grid=goal_grid)
         dists = [Categorical(logits=l) for l in logits]
         if deterministic:
             acts = [l.argmax(dim=-1) for l in logits]
@@ -892,9 +913,17 @@ class ControlNet(nn.Module):
         actions_seq: torch.Tensor,
         hidden0: torch.Tensor | None = None,
         resets_seq: torch.Tensor | None = None,
+        macro_goal_seq: torch.Tensor | None = None,
+        goal_grid_seq: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluate log_prob, entropy, and values for PPO updates over `(T, B, ...)` chunks."""
-        logits, values, _ = self.forward_seq(obs_seq, hidden0=hidden0, resets_seq=resets_seq)
+        logits, values, _ = self.forward_seq(
+            obs_seq,
+            hidden0=hidden0,
+            resets_seq=resets_seq,
+            macro_goal_seq=macro_goal_seq,
+            goal_grid_seq=goal_grid_seq,
+        )
         dists = [Categorical(logits=l) for l in logits]
         log_prob = sum(d.log_prob(actions_seq[..., i]) for i, d in enumerate(dists))
         entropy = sum(d.entropy() for d in dists)
@@ -997,8 +1026,13 @@ class TorchPolicy(Policy):
     @torch.no_grad()
     def act(self, obs: Mapping[str, np.ndarray], state: _TorchPolicyState) -> tuple[np.ndarray, _TorchPolicyState]:
         t_obs = obs_to_torch(obs, self.device, include_items=self.net.cfg.use_items)
-        logits, _, next_h = self.net.forward_step(t_obs, state.hidden)
         n = t_obs["player"].shape[0]
+        macro_goal: torch.Tensor | None = None
+        if self.net.cfg.goal_dim > 0:
+            # Default standalone room-combat evaluation feeds `Intent.combat()` ([1, 0, 0, ...]).
+            macro_goal = torch.zeros((n, self.net.cfg.goal_dim), dtype=torch.float32, device=self.device)
+            macro_goal[:, 0] = 1.0
+        logits, _, next_h = self.net.forward_step(t_obs, state.hidden, macro_goal=macro_goal)
         if self.deterministic:
             actions = torch.stack([l.argmax(dim=-1) for l in logits], dim=-1).cpu().numpy().astype(np.int64)
         else:
@@ -1026,3 +1060,45 @@ class TorchPolicy(Policy):
         if self.checkpoint:
             info["checkpoint"] = self.checkpoint
         return info
+
+
+_EXPANDABLE_INPUT_PARAMS = frozenset({
+    "entity_enc.sprite_emb.weight",  # vocab growth (e.g. obs_v3 27 -> obs_v5 38) along dim 0
+    "self_enc.net.0.weight",         # Intent goal_dim growth (e.g. 105 -> 114) along dim 1
+    "grid_enc.conv.0.weight",        # Intent goal_grid channel (19 -> 20) along dim 1
+})
+
+
+def load_state_dict_compat(net: ControlNet, state_dict: Mapping[str, torch.Tensor]) -> list[str]:
+    """Load checkpoint weights into `net`, zero-initializing only strictly expanded input/vocab slices.
+
+    Guarantees exact step-0 behavioral invariance on `obs_v3` `COMBAT` inputs when warm-starting a Goal-1
+    `obs_v5` + `goal_dim > 0` + `use_goal_grid=True` `ControlNet` from an earlier Goal-0 checkpoint.
+    Returns a list of parameter names that were shape-expanded.
+    """
+    dst = net.state_dict()
+    if set(dst.keys()) != set(state_dict.keys()):
+        missing = sorted(set(dst.keys()) - set(state_dict.keys()))
+        extra = sorted(set(state_dict.keys()) - set(dst.keys()))
+        raise ValueError(f"State dict key mismatch (missing={missing}, extra={extra})")
+
+    adapted: dict[str, torch.Tensor] = {}
+    expanded: list[str] = []
+    for k, target in dst.items():
+        src = state_dict[k].to(device=target.device, dtype=target.dtype)
+        if src.shape == target.shape:
+            adapted[k] = src
+            continue
+        if k not in _EXPANDABLE_INPUT_PARAMS or src.ndim != target.ndim:
+            raise ValueError(f"Incompatible shape for '{k}': checkpoint {tuple(src.shape)} vs model {tuple(target.shape)}")
+        if any(s > t for s, t in zip(src.shape, target.shape)):
+            raise ValueError(f"Cannot shrink '{k}': checkpoint {tuple(src.shape)} vs model {tuple(target.shape)}")
+        # Zero-init the new rows/columns so step-0 outputs match the source checkpoint identically.
+        buf = torch.zeros_like(target)
+        slices = tuple(slice(0, s) for s in src.shape)
+        buf[slices] = src
+        adapted[k] = buf
+        expanded.append(f"{k}: {tuple(src.shape)} -> {tuple(target.shape)}")
+
+    net.load_state_dict(adapted)
+    return expanded

@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from .hippocampus import DOOR_DIRS, Hippocampus, HippocampusSnapshot, RoomMemory, WakeTrigger
-from .intent import DOOR_STEP, INTENT_DIM, Intent, IntentMode, encode_intent_batch_np
+from .intent import DOOR_STEP, INTENT_DIM, Intent, IntentMode, encode_intent_batch_np, encode_intent_grid_np
 from .model import ControlNet, P_X, P_Y, configure_device, load_obs_vocab, obs_to_torch
 from .policy import Policy, episode_rng
 
@@ -335,11 +335,13 @@ class TwoLayerPolicy(Policy):
         decisions_per_sec: float = 15.0,
         damage_spike_threshold: float = 2.0,
         stall_seconds: float = 5.0,
+        cortex_meta: Mapping[str, Any] | None = None,
     ):
         self.device = configure_device(device)
         self.cerebellum = cerebellum.to(self.device)
         self.cerebellum.eval()
         self.cortex_factory = cortex_factory
+        self.cortex_meta = dict(cortex_meta) if cortex_meta is not None else None
         self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v5")
         self.deterministic = bool(deterministic)
         self.seed = int(seed)
@@ -398,6 +400,7 @@ class TwoLayerPolicy(Policy):
         # 2. Layer 1 (`Cerebellum`) vectorized 15 Hz motor forward pass
         t_obs = obs_to_torch(obs, self.device, include_items=self.cerebellum.cfg.use_items)
         macro_goal: torch.Tensor | None = None
+        goal_grid: torch.Tensor | None = None
         if self.cerebellum.cfg.goal_dim > 0:
             if self.cerebellum.cfg.goal_dim != INTENT_DIM:
                 raise ValueError(
@@ -406,8 +409,13 @@ class TwoLayerPolicy(Policy):
             player_xy = np.stack([obs["player"][:, P_X], obs["player"][:, P_Y]], axis=-1)
             goal_np = encode_intent_batch_np(state.intents, player_xy)
             macro_goal = torch.from_numpy(goal_np).to(self.device, non_blocking=True)
+        if self.cerebellum.cfg.use_goal_grid:
+            gg_np = np.stack([encode_intent_grid_np(it) for it in state.intents], axis=0)
+            goal_grid = torch.from_numpy(gg_np).to(self.device, non_blocking=True)
 
-        logits, _, next_h = self.cerebellum.forward_step(t_obs, state.hidden, macro_goal=macro_goal)
+        logits, _, next_h = self.cerebellum.forward_step(
+            t_obs, state.hidden, macro_goal=macro_goal, goal_grid=goal_grid
+        )
         if self.deterministic:
             actions = torch.stack([l.argmax(dim=-1) for l in logits], dim=-1).cpu().numpy().astype(np.int64)
         else:
@@ -434,6 +442,8 @@ class TwoLayerPolicy(Policy):
             "seed": self.seed,
             "params": self.cerebellum.parameter_breakdown()["total"],
         }
+        if self.cortex_meta:
+            info["cortex_meta"] = dict(self.cortex_meta)
         if self.checkpoint:
             info["checkpoint"] = self.checkpoint
         return info

@@ -28,8 +28,18 @@ from tqdm.auto import tqdm
 
 from bota_harness import BotaVecEnv, REASONS
 
+from .cortex import AlgorithmicCortex, TwoLayerPolicy
 from .evaluate import evaluate, load_suite, write_run
-from .model import ControlNet, ModelConfig, OBS_KEYS_REQUIRED, TorchPolicy, configure_device, obs_to_torch
+from .intent import GRID_COLS, GRID_ROWS, INTENT_DIM
+from .model import (
+    ControlNet,
+    ModelConfig,
+    OBS_KEYS_REQUIRED,
+    TorchPolicy,
+    configure_device,
+    load_state_dict_compat,
+    obs_to_torch,
+)
 from .tasks import BaseCombatTask, RewardConfig, make_task
 
 TIME_LIMIT_REASON_ID = REASONS.index("time_limit")
@@ -183,6 +193,72 @@ def load_checkpoint_policy(
     return TorchPolicy(net, device=dev, deterministic=deterministic, seed=seed, name=label, checkpoint=str(path))
 
 
+def load_two_layer_policy(
+    path: str | Path,
+    *,
+    device: str | torch.device | None = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    vram_headroom_gb: float = 4.0,
+) -> TwoLayerPolicy:
+    """Load a saved `.pt` `Cerebellum` checkpoint wrapped in `TwoLayerPolicy(..., AlgorithmicCortex)`."""
+    dev = configure_device(device, vram_headroom_gb=vram_headroom_gb)
+    ckpt = load_checkpoint(path, device=dev)
+    net = ControlNet(ModelConfig(**ckpt["model_cfg"]))
+    net.load_state_dict(ckpt["model_state"])
+    label = f"two_layer:{Path(path).stem}" + (":det" if deterministic else "")
+    return TwoLayerPolicy(
+        net,
+        AlgorithmicCortex,
+        device=dev,
+        deterministic=deterministic,
+        seed=seed,
+        name=label,
+        checkpoint=str(path),
+    )
+
+
+def load_llm_two_layer_policy(
+    path: str | Path,
+    *,
+    model: str = "qwen3:8b",
+    base_url: str | None = None,
+    think: bool | None = False,
+    include_room_map: bool = True,
+    include_floor_map: bool = True,
+    device: str | torch.device | None = None,
+    deterministic: bool = False,
+    seed: int = 0,
+    vram_headroom_gb: float = 4.0,
+) -> TwoLayerPolicy:
+    """Load a saved `.pt` `Cerebellum` checkpoint wrapped in `TwoLayerPolicy(..., OllamaCortex)`."""
+    from .llm_cortex import OllamaClient, OllamaConfig, OllamaCortex
+
+    dev = configure_device(device, vram_headroom_gb=vram_headroom_gb)
+    ckpt = load_checkpoint(path, device=dev)
+    net = ControlNet(ModelConfig(**ckpt["model_cfg"]))
+    net.load_state_dict(ckpt["model_state"])
+    o_cfg = OllamaConfig(
+        model=model,
+        base_url=base_url,
+        think=think,
+        include_room_map=include_room_map,
+        include_floor_map=include_floor_map,
+    )
+    shared_client = OllamaClient(o_cfg.resolved_base_url())
+    label = f"ollama:{Path(path).stem}:{model}" + (":det" if deterministic else "")
+    return TwoLayerPolicy(
+        net,
+        lambda: OllamaCortex(o_cfg, client=shared_client),
+        device=dev,
+        deterministic=deterministic,
+        seed=seed,
+        name=label,
+        checkpoint=str(path),
+        cortex_meta={"backend": "ollama", **o_cfg.to_dict()},
+    )
+
+
 def _slice_obs_np(obs: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, np.ndarray]:
     return {k: v[idx] for k, v in obs.items()}
 
@@ -209,7 +285,12 @@ def _run_periodic_eval(
     try:
         for s_name in suites:
             suite = load_suite(s_name, episodes=episodes)
-            pol = TorchPolicy(net, device=device, deterministic=deterministic, seed=seed, name=label)
+            if suite.scenario.get("kind") == "full_run":
+                pol: Any = TwoLayerPolicy(
+                    net, AlgorithmicCortex, device=device, deterministic=deterministic, seed=seed, name=f"{label}:2L"
+                )
+            else:
+                pol = TorchPolicy(net, device=device, deterministic=deterministic, seed=seed, name=label)
             s_out = out_dir / s_name
             eval_bar = tqdm(
                 total=len(suite.seeds),
@@ -303,7 +384,9 @@ def train_ppo(
             global_decisions = int(ckpt.get("global_decisions", 0))
         elif cfg.init_weights:
             assert ckpt is not None
-            net.load_state_dict(ckpt["model_state"])
+            expanded = load_state_dict_compat(net, ckpt["model_state"])
+            if expanded:
+                print(f"[PPO] Warm-start shape expansion (zero-init): {', '.join(expanded)}", flush=True)
 
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_tag = cfg.run_name or f"{cfg.task}-{m_cfg.core}-{stamp}"
@@ -333,9 +416,31 @@ def train_ppo(
 
         obs_keys = list(OBS_KEYS_REQUIRED) + (["items", "item_mask"] if m_cfg.use_items else [])
         obs, info = env.reset(seed=cfg.seed)
-        train_task.on_reset(info["probe"], env.probe_names)
+        has_goal_task = bool(getattr(train_task, "supports_macro_goal", False))
+        if has_goal_task:
+            train_task.on_reset_obs(obs, info["probe"], env.probe_names)  # type: ignore[attr-defined]
+        else:
+            train_task.on_reset(info["probe"], env.probe_names)
+
+        use_goal_vec = m_cfg.goal_dim > 0
+        use_goal_grid = m_cfg.use_goal_grid
+
+        def _current_goals(cur_obs: dict[str, np.ndarray]) -> tuple[np.ndarray | None, np.ndarray | None]:
+            if has_goal_task:
+                gv, gg = train_task.get_macro_goal(cur_obs)  # type: ignore[attr-defined]
+                return (gv if use_goal_vec else None), (gg if use_goal_grid else None)
+            gv_out: np.ndarray | None = None
+            gg_out: np.ndarray | None = None
+            if use_goal_vec:
+                gv_out = np.zeros((N, m_cfg.goal_dim), dtype=np.float32)
+                gv_out[:, 0] = 1.0  # default COMBAT mode
+            if use_goal_grid:
+                gg_out = np.zeros((N, GRID_ROWS, GRID_COLS), dtype=np.float32)
+            return gv_out, gg_out
 
         obs_buf = {k: np.empty((T, *obs[k].shape), dtype=obs[k].dtype) for k in obs_keys}
+        goal_buf = np.empty((T, N, m_cfg.goal_dim), dtype=np.float32) if use_goal_vec else None
+        goal_grid_buf = np.empty((T, N, GRID_ROWS, GRID_COLS), dtype=np.float32) if use_goal_grid else None
         actions_buf = np.empty((T, N, 4), dtype=np.int64)
         logp_buf = np.empty((T, N), dtype=np.float32)
         values_buf = np.empty((T, N), dtype=np.float32)
@@ -393,13 +498,28 @@ def train_ppo(
                     obs_buf[k][t] = obs[k]
                 resets_buf[t] = is_reset_obs
 
+                gv_np, gg_np = _current_goals(obs)
+                if goal_buf is not None and gv_np is not None:
+                    goal_buf[t] = gv_np
+                if goal_grid_buf is not None and gg_np is not None:
+                    goal_grid_buf[t] = gg_np
+
                 t_obs = obs_to_torch(obs, device, include_items=m_cfg.use_items)
-                act_t, lp_t, _, val_t, next_h = net.act_step(t_obs, h)
+                t_goal = torch.from_numpy(gv_np).to(device, non_blocking=True) if gv_np is not None else None
+                t_ggrid = torch.from_numpy(gg_np).to(device, non_blocking=True) if gg_np is not None else None
+                act_t, lp_t, _, val_t, next_h = net.act_step(t_obs, h, macro_goal=t_goal, goal_grid=t_ggrid)
                 act_np = act_t.cpu().numpy()
 
                 next_obs, rew, term, trunc, info = env.step(act_np)
                 was_reset = info["reset"]
                 valid = ~was_reset
+
+                # Snapshot per-env timeout-bootstrap eligibility BEFORE goal state updates on reset
+                if has_goal_task:
+                    boot_mask = train_task.should_bootstrap_timeout()  # type: ignore[attr-defined]
+                    rew = train_task.step_goal_reward(obs, next_obs, rew, term, trunc, info)  # type: ignore[attr-defined]
+                else:
+                    boot_mask = np.full(N, r_cfg.timeout_penalty == 0.0, dtype=bool)
 
                 actions_buf[t] = act_np
                 logp_buf[t] = lp_t.cpu().numpy()
@@ -408,14 +528,17 @@ def train_ppo(
                 valids_buf[t] = valid
 
                 # Truncation bootstrapping on time_limit (only when timeout is not penalized as a terminal failure)
-                if r_cfg.timeout_penalty == 0.0:
-                    trunc_boot = valid & trunc & (info["reason"] == TIME_LIMIT_REASON_ID)
+                if boot_mask.any():
+                    trunc_boot = valid & trunc & (info["reason"] == TIME_LIMIT_REASON_ID) & boot_mask
                     if trunc_boot.any():
                         b_idx = np.flatnonzero(trunc_boot)
                         b_obs = obs_to_torch(_slice_obs_np(next_obs, b_idx), device, include_items=m_cfg.use_items)
                         b_h = next_h[:, b_idx] if next_h is not None else None
+                        b_gv, b_gg = _current_goals(next_obs)
+                        b_goal = torch.from_numpy(b_gv[b_idx]).to(device, non_blocking=True) if b_gv is not None else None
+                        b_ggrid = torch.from_numpy(b_gg[b_idx]).to(device, non_blocking=True) if b_gg is not None else None
                         with torch.no_grad():
-                            _, b_val, _ = net.forward_step(b_obs, b_h)
+                            _, b_val, _ = net.forward_step(b_obs, b_h, macro_goal=b_goal, goal_grid=b_ggrid)
                         rewards_buf[t, b_idx] += cfg.gamma * b_val.cpu().numpy()
 
                 dones_buf[t] = valid & (term | trunc)
@@ -452,7 +575,10 @@ def train_ppo(
             # Bootstrap value at end of rollout for ongoing episodes
             with torch.no_grad():
                 last_obs_t = obs_to_torch(obs, device, include_items=m_cfg.use_items)
-                _, last_val_t, _ = net.forward_step(last_obs_t, h)
+                l_gv, l_gg = _current_goals(obs)
+                l_goal = torch.from_numpy(l_gv).to(device, non_blocking=True) if l_gv is not None else None
+                l_ggrid = torch.from_numpy(l_gg).to(device, non_blocking=True) if l_gg is not None else None
+                _, last_val_t, _ = net.forward_step(last_obs_t, h, macro_goal=l_goal, goal_grid=l_ggrid)
                 last_val = last_val_t.cpu().numpy()
 
             adv_np, ret_np = compute_gae(
@@ -476,6 +602,8 @@ def train_ppo(
                 return arr.reshape(n_chunks, L, N, *sh).transpose(0, 2, 1, *range(3, 3 + len(sh))).reshape(total_chunks, L, *sh)
 
             c_obs = {k: _to_chunks(obs_buf[k]) for k in obs_keys}
+            c_goal = _to_chunks(goal_buf) if goal_buf is not None else None
+            c_ggrid = _to_chunks(goal_grid_buf) if goal_grid_buf is not None else None
             c_act = _to_chunks(actions_buf)
             c_lp = _to_chunks(logp_buf)
             c_val = _to_chunks(values_buf)
@@ -518,9 +646,24 @@ def train_ppo(
                     mb_valid = torch.from_numpy(np.ascontiguousarray(c_valid[mb].swapaxes(0, 1))).to(device, dtype=torch.float32, non_blocking=True)
                     mb_reset = torch.from_numpy(np.ascontiguousarray(c_reset[mb].swapaxes(0, 1))).to(device, dtype=torch.bool, non_blocking=True)
                     mb_h0 = c_h0[:, mb, :].contiguous() if c_h0 is not None else None
+                    mb_goal = (
+                        torch.from_numpy(np.ascontiguousarray(c_goal[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                        if c_goal is not None else None
+                    )
+                    mb_ggrid = (
+                        torch.from_numpy(np.ascontiguousarray(c_ggrid[mb].swapaxes(0, 1))).to(device, non_blocking=True)
+                        if c_ggrid is not None else None
+                    )
 
                     denom = mb_valid.sum().clamp(min=1.0)
-                    new_lp, ent, new_v = net.evaluate_actions(mb_obs, mb_act, hidden0=mb_h0, resets_seq=mb_reset)
+                    new_lp, ent, new_v = net.evaluate_actions(
+                        mb_obs,
+                        mb_act,
+                        hidden0=mb_h0,
+                        resets_seq=mb_reset,
+                        macro_goal_seq=mb_goal,
+                        goal_grid_seq=mb_ggrid,
+                    )
 
                     log_ratio = new_lp - mb_old_lp
                     ratio = log_ratio.exp()

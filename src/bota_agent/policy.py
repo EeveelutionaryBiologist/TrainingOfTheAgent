@@ -181,4 +181,20 @@ def make_policy(spec: str, seed: int = 0) -> Policy:
         det = arg.endswith(":det")
         ckpt_path = arg[:-4] if det else arg
         return load_checkpoint_policy(ckpt_path, deterministic=det, seed=seed)
-    raise ValueError(f"unknown policy {spec!r}; available: null, uniform, sticky[:hold], untrained[:gru|mlp][:det], ckpt:<path>[:det]")
+    if name == "two_layer" and arg:
+        from .ppo import load_two_layer_policy
+        det = arg.endswith(":det")
+        ckpt_path = arg[:-4] if det else arg
+        return load_two_layer_policy(ckpt_path, deterministic=det, seed=seed)
+    if name == "ollama" and arg:
+        from .ppo import load_llm_two_layer_policy
+        det = arg.endswith(":det")
+        rest = arg[:-4] if det else arg
+        ckpt_path, sep, model_name = rest.partition(":")
+        if not sep or not ckpt_path or not model_name:
+            raise ValueError(f"ollama policy expects 'ollama:<ckpt>:<model>[:det]', got {spec!r}")
+        return load_llm_two_layer_policy(ckpt_path, model=model_name, deterministic=det, seed=seed)
+    raise ValueError(
+        f"unknown policy {spec!r}; available: null, uniform, sticky[:hold], untrained[:gru|mlp][:det], "
+        "ckpt:<path>[:det], two_layer:<path>[:det], ollama:<ckpt>:<model>[:det]"
+    )
