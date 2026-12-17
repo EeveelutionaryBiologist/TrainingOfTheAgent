@@ -218,7 +218,7 @@ Terms of Service pedestals, shots with sprites of their own.
 
 Safe under the rule, but the model has less than a human in these points:
 
-- Banners (item name and description after a pickup, "secret room found") and the item held overhead.
+- Banners themselves ("secret room found", animation timing) and the item held overhead — note that the static fair item text rendered in pickup banners (`name`, `tagline`) and the pause screen (`desc`, `maxCharge`) is mirrored in `schema/item_catalog.json` so `Hippocampus` can resolve observed `item_id`s into human-readable text for `Cortex` without exposing any hidden state.
 - Enemy speech text, particle effects, explosion flashes, scenery (fireflies, rain, tumbleweed), screen shake.
 - Projectile colour beyond the side it belongs to.
 - Sprite animation frames, including which exact frames the player sprite is hidden while blinking.

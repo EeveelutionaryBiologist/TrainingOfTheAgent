@@ -114,11 +114,13 @@ on three seeds (`js/test/scenarios.test.js`).
 
 ### What can appear in a room
 
-Only content with a reviewed view in the observation may appear: Bug, Null Pointer, Memory Leak, Leaklet,
-projectiles, bombs, all pickups, trapdoor, pipe, props. A scenario that sets up anything else is refused with
-`ScenarioError`, and an episode in which something else turns up ends as `unreviewed` (see
-[Observation](#observation)). A full run therefore usually ends at the first room with other enemies. With
-`obs="none"` there is no such restriction.
+Only content with a reviewed view in `obs_v5` may appear: all Floor-1 enemies and bosses (`bug`, `null_pointer`,
+`memory_leak`, `leaklet`, `flaky_test`, `spaghetti_code`, `microservice`, `hallucination`, `monolith`, `stakeholder`),
+Floor-2 carryover additions (`race_condition`, `jira_ticket`, `deprecation_warning`, `infinite_loop`, `loop_segment`),
+projectiles, bombs, all pickups, non-Terms pedestals, familiars (`Duck`, `UnitTest`), trapdoor, pipe, and props.
+A scenario that sets up unreviewed content is refused with `ScenarioError`, and an episode in which unreviewed content
+turns up ends as `unreviewed` (see [Observation](#observation)). Full Floor-1 runs (`full_run_floor1`) run completely
+under fair `obs_v5` with zero unreviewed gaps. With `obs="none"` there is no restriction.
 
 ## Tasks: reward and success
 
@@ -457,11 +459,36 @@ write_run(run, "runs/my_eval")
 The same policy on the same suite gives the same results with any number of environments and workers (tested).
 
 Trained checkpoints (both full `runs/train/.../checkpoints/*.pt` and stripped weights-only `checkpoints/*.pt`) can be
-evaluated directly via `ckpt:<path>` (stochastic) or `ckpt:<path>:det` (greedy `argmax`):
+evaluated directly via `ckpt:<path>[:det]`, wrapped with the fair BFS planner via `two_layer:<path>[:det]`, or paired
+with a local Ollama LLM planner via `ollama:<path>:<preset|tag|path.gguf>[:det]`:
 
 ```
-uv run bota-agent eval --suite boss_monolith --policy ckpt:runs/train/goal0c_mix_v1/checkpoints/latest.pt
+uv run bota-agent eval --suite boss_monolith --policy ckpt:checkpoints/goal1_v2_obs_v5.pt
+uv run bota-agent eval --suite full_run_floor1 --policy two_layer:checkpoints/goal1_v2_obs_v5.pt
 ```
+
+### Local LLM `Cortex v2` (`bota-agent cortex` & `ollama:` policies)
+
+`Cortex v2` (`src/bota_agent/llm_cortex.py`) runs behind the same `Cortex` protocol as `AlgorithmicCortex`, backed by a
+local Ollama server and configured via the declarative allow-list registry `configs/cortex_models.yaml`. Model identity
+stays out of code: you can pass a registry preset (`qwen-27b`, `gemma4-26b-a4b`), any pulled Ollama tag, or a local
+downloaded `.gguf` file path (auto-imported into Ollama on first use). By default, `Cerebellum` runs on CPU during
+`ollama:` evals (`cerebellum_device: "cpu"`) so heavy 26B–27B Q4_K_M models keep 100% of GPU VRAM headroom.
+
+```
+# Show allow-listed presets and currently pulled Ollama models
+uv run bota-agent cortex list
+
+# Optionally pre-import a downloaded .gguf model file into Ollama (use --strict to check allow-list)
+uv run bota-agent cortex import /path/to/gemma-4-26b-a4b-Q4_K_M.gguf --strict
+
+# Evaluate on Floor 1 with an allow-listed preset, Ollama tag, or local .gguf path
+uv run bota-agent eval --suite full_run_floor1 --episodes 10 --envs 1 --workers 1 \
+  --policy ollama:checkpoints/goal1_v2_obs_v5.pt:gemma4-26b-a4b:det
+```
+
+Extra `bota-agent eval` flags for `ollama:` policies: `--cortex-registry FILE`, `--cortex-strict`,
+`--cortex-think {auto,on,off}`, `--cortex-base-url URL`, and `--cerebellum-device {cpu,cuda}`.
 
 ## Training (`bota-agent train`)
 
@@ -526,6 +553,8 @@ uv run bota-harness bench [--scenario bug_room|full_run|<name>|<file>] [--envs N
 uv run bota-harness replay FILE [FILE ...]
 uv run bota-harness view [FILE|FOLDER ...] [--port 8765] [--open]
 uv run bota-agent suites
+uv run bota-agent cortex list [--registry FILE] [--base-url URL]
+uv run bota-agent cortex import PATH.gguf [--registry FILE] [--base-url URL] [--strict]
 uv run bota-agent eval [--suite NAME] [--policy SPEC ...] [--episodes N] [--envs N] [--record N] [--out DIR] [--no-progress] [--json]
 uv run bota-agent train [--config FILE] [--init CKPT | --resume CKPT] [--task NAME] [--name RUN] [--no-progress] [...]
 ```
@@ -578,6 +607,7 @@ The browser checks use Playwright from the game checkout (its `tools/setup-dev.s
 | `BOTA_NODE` | Node executable (default `node` on `PATH`) |
 | `BOTA_HARNESS_JS` | folder with the harness's `core/` and `node/` (default: the repo's `js/`, or the copy in the wheel) |
 | `BOTA_SCENARIOS` | folder of named scenarios (default: the repo's `scenarios/`, or the copy in the wheel) |
+| `OLLAMA_HOST` | local Ollama server URL for `ollama:` policies and `bota-agent cortex` (default `http://localhost:11434`) |
 
 ## Troubleshooting
 
@@ -585,7 +615,7 @@ The browser checks use Playwright from the game checkout (its `tools/setup-dev.s
 |---|---|
 | "game checkout is not the pinned version" | `git -C ../BindingOfTheAgent checkout v1.0` and discard local changes there, or set `BOTA_ALLOW_UNPINNED=1` knowing results are not comparable. |
 | `ScenarioError: ... no reviewed view for: enemy:...` | The scenario sets up content the observation does not cover yet. Use reviewed enemies, or `obs="none"` if nothing is fed to a model. |
-| Full runs end as `unreviewed` almost at once | Expected for now: floor 1 has enemies without reviewed views. |
+| Full runs end as `unreviewed` on deeper floors | Floor 1 (`full_run_floor1`) is 100% reviewed under `obs_v5`; deeper floors still contain unreviewed enemies/bosses or Terms pedestals. |
 | A recording does not replay (`ok: false`, or "✗ differs" in the viewer) | It is `tampered` (control calls), was made on another game commit, or was saved after the next step had already reset the environment. |
 | Low throughput on a laptop | Power management keeps lightly loaded cores slow; try fewer workers than cores (see `docs/phase2-results.md`). |
 | `WorkerStartError: Node executable 'node' not found` | Install Node 22+, or set `BOTA_NODE`. |

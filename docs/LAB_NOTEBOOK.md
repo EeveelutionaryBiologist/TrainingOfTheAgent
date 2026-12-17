@@ -1063,6 +1063,43 @@ Inspecting the **38 boss kills that failed to take the trapdoor** (`131 boss_kil
 - **Actionable fix for future `Cerebellum` passes:** Randomly equip active items during training (or zero-init `active_emb(1..5)` before fine-tuning).
 - **Recordings (`runs/eval/goal1_v2/full_run_floor1/20261215-095033/.../recordings/`):** Includes 5 full Floor-1 clears in the first 20 seeds (`EVAL-F1-0005`, `0008` in 78.1 s, `0009` in 90.6 s, `0016` with only **1 half-heart taken**, `0019` in 76.8 s).
 
+---
+
+## Entry 16 — 2026-12-17: Local LLM `Cortex v2` Infrastructure (`OllamaCortex`, Fair ASCII Maps, Item Text Catalog & Model Registry)
+
+### Design Decisions Locked
+
+1. **Capability-ceiling-first model selection (`configs/cortex_models.yaml`):**
+   - Start live LLM evaluation with two heavier Q4_K_M models (**`qwen-27b`** / Qwen3.8-27B dense and **`gemma4-26b-a4b`** / Gemma4-26B-A4B MoE) before attempting real-time-sized models.
+   - **Rationale:** If a ~26B–27B model cannot drive Floor-1 progression cleanly through `Hippocampus` + `Intent`, the bottleneck is our interface/prompt/`Cerebellum` rather than model scale. Simultaneously, stay mindful of the boundary between Layer 1 and Layer 2 — an over-micromanaging `Cortex` could mask `Cerebellum` navigation weaknesses (e.g., rock-formation sticking) rather than fixing them.
+   - **Zero model identity baked into code:** All model presets, Ollama tags, and `.gguf` allow-list filename patterns live strictly in **`configs/cortex_models.yaml`**.
+2. **Fair ASCII spatial routing (`hippocampus.py`):**
+   - Added lazy, 100% fair ASCII map renderers (`render_room_ascii` for the `9×15` `obs_v5` room grid with column/row rulers and obstacle/door/entity overlays, plus `render_floor_ascii` for the explored `Hippocampus` floor graph) rendered outside escaped JSON so the LLM reads true 2D grids.
+   - Exposes `px_to_tile` / `tile_to_px` and `"tile": [col, row]` on `player` and `pickups`, preparing for rock-formation / labyrinth waypoint routing (`goto_tile`) when `WakeTrigger.STALLED` fires.
+3. **Fair item text catalog (`schema/item_catalog.json`, §3.3 compliant):**
+   - Extracted static UI strings for all **55 items** (`50 passive + 5 active`) directly from `BindingOfTheAgent v1.0` (`src/data/items.js`: `name`, pickup-banner `tagline` from `player.js`, and pause-screen `desc` + `maxCharge` from `screens.js`).
+   - `HippocampusSnapshot` now attaches full `{id, name, tagline, desc}` to occupied pedestals (`room.pickups[i]`), held passive items (`player.items`), and held active items (`player.active_item`, with `charge`/`max_charge`/`ready`), rather than raw vocabulary slugs.
+4. **Strategy-only scratchpad (`notes` ≤ 512 chars):**
+   - Both `DEFAULT_SYSTEM_PROMPT` and `CORTEX_RESPONSE_SCHEMA` explicitly restrict `notes` to high-level build direction and tactical intent (e.g., `"going for fire-rate build, skip shop unless damage item; kite boss at range"`), forbidding duplication of room coordinates, visited/cleared flags, HP, inventory, or history facts already tracked authoritatively by `Hippocampus`.
+
+### Implementation Summary
+
+- **`src/bota_agent/llm_cortex.py`:**
+  - Zero-dependency `OllamaClient` (`urllib.request` → `/api/chat`, `/api/tags`) using Ollama structured JSON schema decoding (`format: CORTEX_RESPONSE_SCHEMA`), configurable `think` with automatic HTTP-400 fallback for models that reject `think`, and idempotent local `.gguf` registration (`ensure_gguf_model` via `ollama create <tag> -f Modelfile`).
+  - Grounded action schema compiling cleanly into `Intent`: `combat`, `exit_door(dir)`, `pickup(index)`, `goto_tile(col, row)`, `goto_xy(x, y)` + optional strategy `notes`. Strict state validation rejects absent/closed doors or invalid indices, retries once with error feedback, and falls back minimally (never silently invoking `AlgorithmicCortex` BFS) while recording full latency/token/error telemetry (`OllamaCortexStats` + optional `trace`).
+  - `resolve_cortex_model(...)` seamlessly accepts a preset name (`qwen-27b`, `gemma4-26b-a4b`), a manually downloaded `.gguf` path, or any Ollama tag, with optional `--cortex-strict` allow-list enforcement.
+- **VRAM isolation & CLI wiring (`ppo.py`, `policy.py`, `cli.py`):**
+  - `load_llm_two_layer_policy` defaults `Cerebellum` (805k params) to **`cpu`** (`cerebellum_device: "cpu"` in `cortex_models.yaml`), leaving **100% of RTX 4090's 24 GB VRAM** free for 26B–27B Q4_K_M weights + KV cache.
+  - Added `ollama:<ckpt>:<preset|tag|path.gguf>[:det]` policy spec, `--cortex-registry` / `--cortex-strict` / `--cortex-think` / `--cortex-base-url` / `--cerebellum-device` flags on `bota-agent eval`, and `bota-agent cortex list | import <file.gguf>`.
+- **Architecture diagram fix & sync (`../nn_architecture_diagram.html`):**
+  - Replaced host-only CSS variables and external Tailwind CDN with a self-contained dark/light theme and updated the interactive diagram from the Entry-1 `obs_v2` draft to the live `obs_v5` `Cerebellum` (`805,403` exact params verified against `ControlNet`).
+- **Verification:** **`15/15` tests passing** (`tests/test_llm_cortex.py` + `tests/test_two_layer.py`, incl. loopback mock Ollama HTTP server, GGUF allow-list & idempotent import, `think` HTTP-400 fallback, and 55/55 item catalog coverage) + `bota-agent cortex list` CLI check.
+
+### Next Steps
+1. Pull or download **`qwen-27b`** and **`gemma4-26b-a4b`** (Q4_K_M) and start `ollama serve`.
+2. Build & run a fast **Stage-A offline `Cortex` benchmark** (~20 frozen `HippocampusSnapshot` scenarios testing JSON validity, ASCII obstacle detouring, item/shop judgment, `DAMAGE_SPIKE`, and `STALLED` recovery), followed by **Stage-B live Floor-1 evals** comparing `qwen-27b`, `gemma4-26b-a4b`, and `AlgorithmicCortex` on frozen `checkpoints/goal1_v2_obs_v5.pt`.
+
+
 
 
 
