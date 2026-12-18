@@ -1095,9 +1095,11 @@ Inspecting the **38 boss kills that failed to take the trapdoor** (`131 boss_kil
   - Replaced host-only CSS variables and external Tailwind CDN with a self-contained dark/light theme and updated the interactive diagram from the Entry-1 `obs_v2` draft to the live `obs_v5` `Cerebellum` (`805,403` exact params verified against `ControlNet`).
 - **Verification:** **`15/15` tests passing** (`tests/test_llm_cortex.py` + `tests/test_two_layer.py`, incl. loopback mock Ollama HTTP server, GGUF allow-list & idempotent import, `think` HTTP-400 fallback, and 55/55 item catalog coverage) + `bota-agent cortex list` CLI check.
 
-### Next Steps
+### Next Steps & Future `Cortex` Experiments
 1. Pull or download **`qwen-27b`** and **`gemma4-26b-a4b`** (Q4_K_M) and start `ollama serve`.
 2. Build & run a fast **Stage-A offline `Cortex` benchmark** (~20 frozen `HippocampusSnapshot` scenarios testing JSON validity, ASCII obstacle detouring, item/shop judgment, `DAMAGE_SPIKE`, and `STALLED` recovery), followed by **Stage-B live Floor-1 evals** comparing `qwen-27b`, `gemma4-26b-a4b`, and `AlgorithmicCortex` on frozen `checkpoints/goal1_v2_obs_v5.pt`.
+3. **Future ablation — Stateless snapshot vs. Rolling multi-turn chat window:** Start with stateless `[system, user]` calls (`num_ctx = 4096`) to keep KV-cache footprint minimal, then test a rolling multi-turn conversation window (keeping recent user/assistant turns in-context, hardware/VRAM permitting). Hypothesis to test (especially when moving to smaller real-time-viable models): models often reason more coherently once they are in multi-turn conversational "flow" rather than cold-starting every decision from a single snapshot.
+
 
 
 
