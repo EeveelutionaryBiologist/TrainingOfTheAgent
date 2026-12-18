@@ -1100,6 +1100,81 @@ Inspecting the **38 boss kills that failed to take the trapdoor** (`131 boss_kil
 2. Build & run a fast **Stage-A offline `Cortex` benchmark** (~20 frozen `HippocampusSnapshot` scenarios testing JSON validity, ASCII obstacle detouring, item/shop judgment, `DAMAGE_SPIKE`, and `STALLED` recovery), followed by **Stage-B live Floor-1 evals** comparing `qwen-27b`, `gemma4-26b-a4b`, and `AlgorithmicCortex` on frozen `checkpoints/goal1_v2_obs_v5.pt`.
 3. **Future ablation — Stateless snapshot vs. Rolling multi-turn chat window:** Start with stateless `[system, user]` calls (`num_ctx = 4096`) to keep KV-cache footprint minimal, then test a rolling multi-turn conversation window (keeping recent user/assistant turns in-context, hardware/VRAM permitting). Hypothesis to test (especially when moving to smaller real-time-viable models): models often reason more coherently once they are in multi-turn conversational "flow" rather than cold-starting every decision from a single snapshot.
 
+---
+
+## Entry 17 — 2026-12-18 (Branch `cortex-v2-iter`): Live Local LLM `Cortex v2.1` Iteration, Stage-A Ablations & 30-Seed Floor-1 Showdown (`gemma4:26b` Beats `AlgorithmicCortex`!)
+
+All work in this entry lives on branch **`cortex-v2-iter`** (branched cleanly from committed `main` `3e9638b`), evaluated against frozen `checkpoints/goal1_v2_obs_v5.pt` (`Cerebellum` on `cpu`, 100% of RTX 4090 VRAM reserved for Ollama) under strict §3.3 fairness.
+
+### 1. First Live Smoke Diagnostics (`v2.0` Baseline)
+
+- **First live Floor-1 clear (`qwen3.8:27b`, `EVAL-F1-0000`):** Beat Floor 1 on the **very first try** (`floor_exit` in `125.8 s` play / `56.2 s` wall, 24 kills, 1 boss kill, `p50 = 1.16 s/call`), reading fair item text (`Prompt Caching`, `Benchmark Overfitting`) cleanly. Initial 5-seed smoke eval (`EVAL-F1-0000..0004`): `qwen3.8:27b` **2/5 (40%)** vs. `AlgorithmicCortex` 0/5.
+- **Concrete failure modes surfaced by tracing `EVAL-F1-0001` (`qwen3.8:27b`) and `EVAL-F1-0000` (`gemma4:26b`):**
+  1. **Flat JSON Schema omission bug:** Because `v2.0` only required `["action", "reason"]`, Ollama's GBNF grammar let models emit `{"action": "exit_door", "reason": "..."}` without `"dir"` or `{"action": "pickup"}` without `"index"` (causing 9 retries on `gemma4:26b`, 12/16 fallbacks on `gemma4:latest`, 9/16 on `GLM-4.7-flash`).
+  2. **Unaffordable shop / empty pedestal / full-HP heart loops:** `gemma4:26b` looped 33 stalls trying to buy a 15¢ item and 3¢ shop heart with `0 credits` and `6/6 HP`.
+  3. **Pit-island & rock-locked pickup stalls:** On `EVAL-F1-0001`, `qwen3.8:27b` burned ~180 s across 18 `STALLED` calls trying `goto_tile` waypoints to reach a 1¢ coin surrounded by pits (`~`).
+  4. **Cold model-swap timeout:** Swapping 16–17 GB Q4_K_M weights in Ollama exceeded `timeout_s = 60.0` on call 1 (bumped to `120.0`).
+
+### 2. Stage-A Offline `Cortex` Benchmark (`src/bota_agent/cortex_bench.py`, 16 Cases) & `v2.1` Engineering Fixes
+
+Built a deterministic 16-case offline `HippocampusSnapshot` diagnostic suite covering combat, Treasure/Boss routing, locked doors (with/without keys), item-text shop decisions (`Blockchain` vs. `Stack Overflow Printout`), unaffordable shops, empty pedestals, `DAMAGE_SPIKE` urgent healing, pit-island abandonment, and C-shaped rock-bunker ASCII detouring (`15_stalled_rock_detour_to_door`). `AlgorithmicCortex` scores **14/16 (87.5%)**, failing only the two LLM-native cases (`09_shop_skip_blockchain` and `15_stalled_rock_detour_to_door`).
+
+**Key `Cortex v2.1` upgrades (`llm_cortex.py`, `hippocampus.py`, `cortex.py`, `evaluate.py`, `configs/cortex_models.yaml`):**
+- **Discriminated-union (`oneOf`) JSON Schema** (`build_response_schema`) placing `reason` first (short micro-CoT) followed by strictly required per-action parameters (`combat`, `exit_door(dir)`, `pickup(index)`, `goto_tile(col, row)`) — dropped redundant `goto_xy` from the schema.
+- **Fair `DOORS_HERE` & `PICKUPS_HERE` summaries + fair §3.3 legality checks:** Validator rejects empty pedestals, opened chests, unaffordable shop items (`price > credits`), locked chests with 0 approvals, full-HP red hearts (unless holding `swap_file`), player self-tiles, and impassable wall/rock/block/pit tiles (`room_tiles` + `floating` from `obs_v5`).
+- **Sharpened `STALLED` guidance + deduplicated `stalled_in_room` memory:** Abandon non-essential/pit-enclosed pickups immediately; reserve `goto_tile` corridor-corner detours for blocked doors/pedestals/trapdoors.
+- **Automatic eval telemetry (`Policy.metrics` → `summary.json`):** Every `bota-agent eval` run now logs `cortex_calls`, `trigger_counts`, retries, schema/HTTP errors, fallbacks, token totals, and `p50`/`p95` latencies.
+
+#### Stage-A Before vs. After (`v2.0` → `v2.1`) Across 5 Local Models
+
+| Model | `v2.0` Score | **`v2.1` Score** | Schema Err (`v2.0→v2.1`) | Fallbacks (`v2.0→v2.1`) | `v2.1` p50 | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `AlgorithmicCortex` (v1 BFS) | 14/16 (87.5%) | 14/16 (87.5%) | 0 → 0 | 0 → 0 | 0 ms | Fails `09_shop_skip_blockchain`, `15_rock_detour` |
+| **`qwen3.8:27b`** (`room_map=on_stall`, `think_on_stall=True`) | 10/16 (62.5%) | **16/16 (100.0%)** | 4 → **0** | 1 → **0** | **674 ms** | Solves ASCII rock-bunker detour (`tile=(3,1)`)! |
+| **`gemma4:26b`** (`room_map=on_stall`, `think=False`) | 11/16 (68.8%) | **15/16 (93.8%)** | 9 → **0** | 0 → **0** | **261 ms** | Beats BFS at 4 calls/sec; `0` notes leaks |
+| `GLM-4.7-flash` (`room_map=always` / `on_stall`) | 8/16 (50.0%) | **15/16** / 14/16 | 18 → **1–2** | 9 → **0–1** | **243 ms** | Fast Stage-A surprise; fails `15_rock_detour` |
+| `gemma4:latest` (`room_map=always`) | 10/16 (12 FB) | 11/16 (68.8%) | 24 → **1** | 12 → **0** | 311 ms | Schema fixed, weaker graph routing |
+| `llama3.1:8b-instruct` (`room_map=always`) | 2/16 (12.5%) | 9/16 (56.2%) | 1 → 4 | 0 → 0 | 230 ms | Too weak on Floor-1 routing / shop judgment |
+
+#### Stage-A Design Ablations — What Works vs. What to Abandon
+
+| Ablation | Result | Verdict |
+|---|---|---|
+| **`oneOf` discriminated schema + fair summaries** | `qwen3.8:27b` `10→15/16`, `gemma4:26b` `11→14/16`, `GLM-4.7-flash` `8→15/16`; `0` fallbacks on both 26B–27B models | **Keep (critical win)** |
+| **`room_map_mode = "on_stall"` vs. `"always"`** | `gemma4:26b`: **`14→15/16`** & **`327→261 ms`** (-20% latency); `qwen3.8:27b`: **`787→582 ms`** (-26% latency) at `15/16` | **Keep as default** (less visual noise on normal transitions!) |
+| **`think = True` (all calls) on `gemma4:26b`** | Regressed `327→1,912 ms`, added `6` schema errs & `2` fallbacks, still `14/16` | **Abandon for Gemma4** |
+| **`think_on_stall = True` (capped ≤ 2/room + fast `think=False` retry) on `qwen3.8:27b`** | Unlocked **`16/16 (100%)`** on Stage-A at `674 ms` p50; uncapped `think_on_stall` hung 14 min on `EVAL-F1-0005` via `num_predict=1024` `<think>` overflow → fixed with `max_think_stalls_per_room=2`, `think_num_predict=1536`, and `think=False` retry | **Keep (capped) for Qwen; optional** |
+| **`include_notes = False` vs. `True` (Stage-A)** | `qwen3.8:27b` `15/16` both (`767 vs 787 ms`), `gemma4:26b` `14/16` both (`283 vs 327 ms`); `0` fact leaks when `think=False` (note: `think=True` caused 8/16 fact leaks in `notes` on Qwen!) | **Keep (low cost); monitor fact drift when thinking** |
+
+### 3. Live 30-Seed Unmodified Floor-1 Showdown (`EVAL-F1-0000..0029`, Frozen `goal1_v2_obs_v5.pt`, `--record 10`)
+
+All runs stored under `runs/eval/cortex_v2_showdown/` with 10 watchable recordings each (`EVAL-F1-0000..0009`):
+
+| Policy (`goal1_v2_obs_v5.pt`, `n = 30` seeds) | `floor_exit` Win % | Boss Kill % | Death % | Timeout % | Med Clear | Denied/ep | Stalls (30 ep) | LLM p50 | Schema Err | HTTP Err | Fallbacks | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `AlgorithmicCortex` (`two_layer`, v1 BFS) | 23.3% (7/30) | 30.0% (9/30) | 50.0% | 26.7% | 97.2 s | 36.6 | 737 | — | 0 | 0 | 0 | 70.7 s |
+| **`gemma4:26b` (`v2.1`, stateless `history=0`)** | **26.7% (8/30)** | 30.0% (9/30) | 56.7% | **16.7%** | **89.4 s** | **3.5** | **383** | **420 ms** | **2 / 828** | **0** | **0** | **502.6 s** |
+| `gemma4:26b` (rolling chat `history=4`) | 20.0% (6/30) | 30.0% (9/30) | 46.7% | 33.3% | 93.6 s | 8.9 | 710 | 442 ms | 78 | 43 | 61 | 769.8 s |
+| **`qwen3.8:27b` (`v2.1`, `think_on_stall`)** | 20.0% (6/30) | **33.3% (10/30)** | 56.7% | 23.3% | **83.8 s** | **4.8** | 524 | 1,218 ms | 71 | 168* | 170 | 1,494.0 s |
+| `GLM-4.7-flash` (`v2.1`, fast wildcard) | 6.7% (2/30) | 20.0% (6/30) | 26.7% | 66.7% | 70.4 s | 5.5 | 1,281 | 437 ms | 390 | 0 | 88 | 1,580.4 s |
+
+*\*Post-run root-cause hygiene fix applied in `hippocampus.py` & `configs/cortex_models.yaml`: `stalled_in_room` previously appended unbounded duplicates on wedged rooms, pushing large 10-room + thinking prompts past `num_ctx = 4096` (explaining the 168 HTTP errors on Qwen & 43 on `history=4`). Now deduplicated with counts (`"exit:down (x4)"`), `num_ctx` raised `4096 → 8192`, and `last_http_error` logged in `summary.json`.*
+
+### 4. Key Scientific Takeaways & Recommendations
+
+1. **`gemma4:26b` (`gemma4-26b-a4b`, stateless `v2.1`) is the clear current champion:**
+   - **Outperformed `AlgorithmicCortex` on unmodified Floor 1** (`26.7%` vs `23.3%` clears, **-10% fewer timeouts**, **8 s faster median clear**, **10× lower `denied/ep` (`3.5` vs `36.6`)**, and **half the total stalls (`383` vs `737`)**)!
+   - **Rock-solid reliability:** Across **828 live LLM calls**, **99.76% first-attempt valid** (`2` retries, **`0` HTTP errors, `0` fallbacks**) at **`420 ms` median latency** (~16.7 s wall time per full Floor-1 run — genuinely close to real-time viable already!).
+2. **`qwen3.8:27b` shines on strategic routing & boss reach (`33.3%` boss kills, `83.8 s` median clear, `16/16` Stage-A)** — and even demonstrated live rock-wall detouring (`goto_tile: 7,1` on `EVAL-F1-0016`) and warp-pipe usage (`EVAL-F1-0005`). Its 4 boss-kill-no-exit runs (`0005`, `0009`, `0011`, `0017`) were primarily `Cerebellum` trapdoor/pickup stalling rather than strategic errors; now that `num_ctx=8192` + `stalled_in_room` dedup are fixed, a clean follow-up re-run of `qwen3.8:27b` should eliminate the HTTP errors too.
+3. **Rolling multi-turn chat (`history=4`) hurt on `gemma4:26b` (abandon for large models; revisit only for tiny ≤ 8B models at `num_ctx=8192`):** Doubling stalls (`383 → 710`) and timeouts (`16.7% → 33.3%`) showed that feeding raw prior JSON turns creates **autoregressive loop lock-in** during stalls, whereas stateless `HippocampusSnapshot` (`K=10` `recent_history` + strategy `notes`) stays crisp and error-free.
+4. **Lightweight wildcard (`GLM-4.7-flash`) collapsed live despite `14–15/16` offline (`6.7%` win, `66.7%` timeout, `390` schema errors, `1,281` stalls):** Single-turn offline benchmarks miss **multi-step closed-loop recovery** — live closed-loop evaluation is essential!
+5. **The #1 Floor-1 bottleneck is now clearly back on Layer 1 (`Cerebellum`), not `Cortex`:**
+   - Look at the seed union: `gemma4:26b` + `qwen3.8:27b` cleared **13 distinct seeds out of 30** (vs. 7 for BFS), and **40–50%** of remaining failures are `Cerebellum` combat chip damage or rock/trapdoor wedging (`active_emb` OOD + C-bunker navigation).
+   - **Recommended next milestone decision for user:**
+     - **Option A:** One targeted **`Cerebellum v4` pass** (fix `active_emb` OOD by equipping active items in training + C-bunker/trapdoor polish) → immediately unlocks higher Floor-1 win rates (`35–50%+`) across ALL `Cortex` backends AND prepares `COMBAT_KITE` / `COMBAT_AGGRO` tactical modes!
+     - **Option B:** Push `Cortex v2` further (re-verify `qwen3.8:27b` at `num_ctx=8192`, test `n = 100` eval on `gemma4:26b` vs `AlgorithmicCortex`, or start async background-thread `Cortex` / Floor-2 `obs_v6` progression!).
+
+
 
 
 

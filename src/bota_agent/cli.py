@@ -45,6 +45,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         cortex_opts["base_url"] = args.cortex_base_url
     if getattr(args, "cortex_think", "auto") != "auto":
         cortex_opts["think"] = args.cortex_think == "on"
+    if getattr(args, "cortex_history", None) is not None:
+        cortex_opts["history_turns"] = args.cortex_history
+    if getattr(args, "cortex_no_notes", False):
+        cortex_opts["include_notes"] = False
+    if getattr(args, "cortex_room_map", None):
+        cortex_opts["room_map_mode"] = args.cortex_room_map
     if getattr(args, "cerebellum_device", None):
         cortex_opts["device"] = args.cerebellum_device
 
@@ -209,6 +215,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cortex-registry", default=None, help="path to cortex_models.yaml allow-list registry")
     p.add_argument("--cortex-strict", action="store_true", help="require ollama tags / .gguf files to match the allow-list")
     p.add_argument("--cortex-think", choices=("auto", "on", "off"), default="auto", help="override Ollama `think` mode for LLM Cortex")
+    p.add_argument("--cortex-history", type=int, default=None, help="rolling multi-turn chat window turns (0 = stateless)")
+    p.add_argument("--cortex-no-notes", action="store_true", help="disable LLM strategy scratchpad (`notes`)")
+    p.add_argument("--cortex-room-map", choices=("always", "on_stall", "never"), default=None, help="control 9x15 ASCII room map inclusion")
     p.add_argument("--cortex-base-url", default=None, help="override Ollama server URL (default: $OLLAMA_HOST or http://localhost:11434)")
     p.add_argument("--cerebellum-device", default=None, help="override Cerebellum device for ollama policies (default: cpu from registry)")
     p.add_argument("--episodes", type=int, default=None, help="only the first N seeds of the suite")

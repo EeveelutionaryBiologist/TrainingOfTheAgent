@@ -447,3 +447,34 @@ class TwoLayerPolicy(Policy):
         if self.checkpoint:
             info["checkpoint"] = self.checkpoint
         return info
+
+    def metrics(self, state: _TwoLayerState) -> dict[str, Any]:
+        """Aggregate Layer-2 telemetry (Cortex calls, wake triggers, and LLM latency/error stats)."""
+        out: dict[str, Any] = {
+            "cortex_calls": int(state.cortex_calls),
+            "trigger_counts": dict(sorted(state.trigger_counts.items())),
+        }
+        llm_stats = [getattr(c, "stats", None) for c in state.cortices]
+        llm_stats = [s for s in llm_stats if s is not None and hasattr(s, "latencies_ms")]
+        if llm_stats:
+            lats: list[float] = []
+            for s in llm_stats:
+                lats.extend(s.latencies_ms)
+            arr = np.asarray(lats, dtype=np.float64) if lats else np.zeros(1)
+            out["llm"] = {
+                "calls": sum(s.calls for s in llm_stats),
+                "retries": sum(s.retries for s in llm_stats),
+                "schema_errors": sum(s.schema_errors for s in llm_stats),
+                "http_errors": sum(s.http_errors for s in llm_stats),
+                "fallbacks": sum(s.fallbacks for s in llm_stats),
+                "prompt_tokens": sum(s.prompt_tokens for s in llm_stats),
+                "completion_tokens": sum(s.completion_tokens for s in llm_stats),
+                "latency_ms_mean": round(float(arr.mean()), 1) if lats else 0.0,
+                "latency_ms_p50": round(float(np.percentile(arr, 50)), 1) if lats else 0.0,
+                "latency_ms_p95": round(float(np.percentile(arr, 95)), 1) if lats else 0.0,
+                "total_llm_s": round(float(arr.sum() / 1000.0), 2) if lats else 0.0,
+            }
+            last_errs = [getattr(s, "last_http_error", "") for s in llm_stats if getattr(s, "last_http_error", "")]
+            if last_errs:
+                out["llm"]["last_http_error"] = last_errs[-1]
+        return out

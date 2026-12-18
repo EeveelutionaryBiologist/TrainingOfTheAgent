@@ -163,6 +163,7 @@ class EvalRun:
     run: dict[str, Any]                 # env.describe(): game, harness, observation, ... (R16)
     seconds: float
     recordings: list[str]
+    metrics: dict[str, Any] | None = None
 
 
 def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int | None = None, record: int = 0,
@@ -207,19 +208,29 @@ def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int |
             if reset.any():
                 state = policy.reset(state, reset, [sc["seed"] if sc else None for sc in env.scenarios])
         run = env.describe()
+        policy_metrics = policy.metrics(state)
     finally:
         env.close()
     results = [found[s] for s in suite.seeds]
     return EvalRun(policy=policy.describe(), suite=suite.describe(), summary=summarize(results, suite),
-                   results=results, run=run, seconds=time.perf_counter() - t0, recordings=sorted(saved))
+                   results=results, run=run, seconds=time.perf_counter() - t0, recordings=sorted(saved),
+                   metrics=policy_metrics)
 
 
 def write_run(run: EvalRun, out_dir: str | os.PathLike) -> Path:
     """summary.json (policy, suite, run description, summary) and episodes.jsonl (one line per seed)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    summary = {"policy": run.policy, "suite": run.suite, "summary": run.summary, "seconds": round(run.seconds, 2),
-               "recordings": run.recordings, "run": run.run}
+    summary: dict[str, Any] = {
+        "policy": run.policy,
+        "suite": run.suite,
+        "summary": run.summary,
+        "seconds": round(run.seconds, 2),
+        "recordings": run.recordings,
+        "run": run.run,
+    }
+    if run.metrics:
+        summary["metrics"] = run.metrics
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str) + "\n", encoding="utf-8")
     with open(out / "episodes.jsonl", "w", encoding="utf-8") as f:
         for r in run.results:

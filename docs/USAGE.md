@@ -482,13 +482,19 @@ uv run bota-agent cortex list
 # Optionally pre-import a downloaded .gguf model file into Ollama (use --strict to check allow-list)
 uv run bota-agent cortex import /path/to/gemma-4-26b-a4b-Q4_K_M.gguf --strict
 
+# Run the fast 16-case Stage-A offline Cortex benchmark (~15-30s/model)
+uv run python -m bota_agent.cortex_bench --model gemma4-26b-a4b
+
 # Evaluate on Floor 1 with an allow-listed preset, Ollama tag, or local .gguf path
 uv run bota-agent eval --suite full_run_floor1 --episodes 10 --envs 1 --workers 1 \
-  --policy ollama:checkpoints/goal1_v2_obs_v5.pt:gemma4-26b-a4b:det
+  --policy ollama:checkpoints/goal1_v2_obs_v5.pt:gemma4-26b-a4b
 ```
 
 Extra `bota-agent eval` flags for `ollama:` policies: `--cortex-registry FILE`, `--cortex-strict`,
-`--cortex-think {auto,on,off}`, `--cortex-base-url URL`, and `--cerebellum-device {cpu,cuda}`.
+`--cortex-think {auto,on,off}`, `--cortex-history N`, `--cortex-no-notes`,
+`--cortex-room-map {always,on_stall,never}`, `--cortex-base-url URL`, and `--cerebellum-device {cpu,cuda}`.
+`TwoLayerPolicy` automatically records Layer-2 & LLM telemetry (`cortex_calls`, `trigger_counts`, retries,
+schema/HTTP errors, fallbacks, tokens, `p50`/`p95` latency) into `summary.json` under `metrics`.
 
 ## Training (`bota-agent train`)
 

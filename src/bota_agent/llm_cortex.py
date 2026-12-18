@@ -16,6 +16,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -32,58 +33,59 @@ from .hippocampus import (
     WakeTrigger,
     tile_to_px,
 )
-from .intent import GRID_COLS, GRID_ROWS, Intent, ROOM_H, ROOM_W
+from .intent import DOOR_STEP, GRID_COLS, GRID_ROWS, Intent, ROOM_H, ROOM_W
 
-# Grounded JSON schema passed to Ollama's `format` parameter for structured output decoding.
-CORTEX_RESPONSE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "action": {
-            "type": "string",
-            "enum": ["combat", "exit_door", "pickup", "goto_tile", "goto_xy"],
-        },
-        "dir": {
-            "type": "string",
-            "enum": ["up", "right", "down", "left"],
-        },
-        "index": {
-            "type": "integer",
-            "minimum": 0,
-        },
-        "col": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": GRID_COLS - 1,
-        },
-        "row": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": GRID_ROWS - 1,
-        },
-        "x": {
-            "type": "number",
-            "minimum": 0.0,
-            "maximum": ROOM_W,
-        },
-        "y": {
-            "type": "number",
-            "minimum": 0.0,
-            "maximum": ROOM_H,
-        },
-        "reason": {
-            "type": "string",
-        },
-        "notes": {
-            "type": "string",
-            "description": (
-                "Strategy-only scratchpad (<= 512 chars): build plan and tactical rules only "
-                "(e.g., 'going for fire-rate build, skip shop unless damage up'). Never restate "
-                "room coords, visited/cleared flags, HP, credits, items, or history facts."
-            ),
-        },
-    },
-    "required": ["action", "reason"],
+_NOTES_SCHEMA_PROP: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        "Strategy-only scratchpad (<= 512 chars): build plan and tactical rules only "
+        "(e.g., 'going for fire-rate build, skip shop unless damage up'). Never restate "
+        "room coords, visited/cleared flags, HP, credits, items, or history facts."
+    ),
 }
+
+
+def build_response_schema(*, include_notes: bool = True) -> dict[str, Any]:
+    """Build a discriminated-union (`oneOf`) JSON Schema for Ollama structured decoding.
+
+    Using `oneOf` with exact per-action `required` keys guarantees Ollama's GBNF grammar
+    never omits `dir` on `exit_door`, `index` on `pickup`, or `col`/`row` on `goto_tile`.
+    Placing `reason` first gives the model a short micro-CoT before committing to `action`.
+    """
+    def _variant(action_name: str, extra_props: dict[str, Any], extra_req: list[str]) -> dict[str, Any]:
+        props: dict[str, Any] = {
+            "reason": {"type": "string"},
+            "action": {"const": action_name},
+        }
+        props.update(extra_props)
+        if include_notes:
+            props["notes"] = dict(_NOTES_SCHEMA_PROP)
+        return {
+            "type": "object",
+            "properties": props,
+            "required": ["reason", "action", *extra_req],
+            "additionalProperties": False,
+        }
+
+    return {
+        "oneOf": [
+            _variant("combat", {}, []),
+            _variant("exit_door", {"dir": {"type": "string", "enum": list(DOOR_DIRS)}}, ["dir"]),
+            _variant("pickup", {"index": {"type": "integer", "minimum": 0, "maximum": 15}}, ["index"]),
+            _variant(
+                "goto_tile",
+                {
+                    "col": {"type": "integer", "minimum": 0, "maximum": GRID_COLS - 1},
+                    "row": {"type": "integer", "minimum": 0, "maximum": GRID_ROWS - 1},
+                },
+                ["col", "row"],
+            ),
+        ]
+    }
+
+
+# Default grounded JSON schema passed to Ollama's `format` parameter.
+CORTEX_RESPONSE_SCHEMA: dict[str, Any] = build_response_schema(include_notes=True)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are Cortex, the strategic planner for an autonomous player in a top-down roguelike dungeon.\n"
@@ -91,25 +93,31 @@ DEFAULT_SYSTEM_PROMPT = (
     "Your job is room-level and floor-level strategy using ONLY the provided fair state and ASCII maps.\n\n"
     "Goal: Explore Floor 1 efficiently (visit the Treasure Room for a free item when reachable), defeat the "
     "Floor Boss, and enter the Trapdoor to descend.\n\n"
-    "Respond ONLY with a single JSON object matching the schema:\n"
-    '- {"action": "combat", "reason": "..."} -> Fight enemies/boss in the current room.\n'
-    '- {"action": "exit_door", "dir": "up|right|down|left", "reason": "..."} -> Walk through a present, passable door.\n'
-    '- {"action": "pickup", "index": 0, "reason": "..."} -> Collect/enter pickup/pedestal/trapdoor at `room.pickups[index]`.\n'
-    '- {"action": "goto_tile", "col": 0..14, "row": 0..8, "reason": "..."} -> Move to a specific walkable room tile (useful for routing around rocks/pits when stalled).\n'
-    '- {"action": "goto_xy", "x": 0..960, "y": 0..576, "reason": "..."} -> Move to an exact room pixel coordinate.\n'
+    "Respond ONLY with a single JSON object (put concise `reason` <= 12 words FIRST, then `action` + required fields):\n"
+    '- {"reason": "...", "action": "combat"} -> Fight enemies/boss in the current room.\n'
+    '- {"reason": "...", "action": "exit_door", "dir": "up|right|down|left"} -> Walk through a passable door listed in DOORS_HERE.\n'
+    '- {"reason": "...", "action": "pickup", "index": 0} -> Collect/enter a COLLECTIBLE item/pedestal/trapdoor in PICKUPS_HERE.\n'
+    '- {"reason": "...", "action": "goto_tile", "col": 0..14, "row": 0..8} -> Move to an open walkable `.` tile on ROOM_MAP.\n'
     '- Optional "notes": STRATEGY-ONLY scratchpad (<= 512 chars, persisted across calls; omit to keep unchanged). '
     'Record ONLY high-level build direction or tactical intent (e.g., "going for fire-rate build, skip shop unless '
     'damage item; kite boss at range"). NEVER write factual state (room coords, visited/cleared rooms, HP, credits, '
     'inventory, or past outcomes) here — `floor`, `room`, `player`, and `recent_history` already hold all facts '
     'authoritatively.\n\n'
     "Rules:\n"
-    "1. If enemies_total > 0, choose `combat` unless you urgently need a free floor heart at critical HP.\n"
-    "2. Never choose a door that is absent or closed (except locked doors when player.approvals > 0).\n"
-    "3. Use item names, taglines, and descriptions on pedestals and in `player.items` to evaluate builds and "
-    "avoid wasting credits on weak/joke shop items.\n"
-    "4. If `trigger` is `stalled`, do NOT repeat the exact same blocked target: either route via an open "
-    "`goto_tile` waypoint around obstacles on the room ASCII map, or pick a different valid target/door.\n"
-    "5. Keep `reason` concise (<= 12 words)."
+    "1. COMBAT: If enemies_total > 0, choose `combat` — EXCEPT on `damage_spike` when HP <= 2 and a FREE heart/guardrail "
+    "is collectible on the floor, in which case grab the heart first.\n"
+    "2. DOORS & KEYS: Only pick a passable door from DOORS_HERE. If a locked Treasure Room door can be unlocked "
+    "(player.approvals > 0), prioritize unlocking it for the free item!\n"
+    "3. ITEMS & SHOPS: Never pick EMPTY pedestals, UNAFFORDABLE shop items, or hearts at FULL HP. Read item names, "
+    "taglines, and descriptions to buy strong upgrades and skip joke/useless items (like Blockchain). After killing "
+    "the boss, collect any beneficial free pedestal before taking the Trapdoor.\n"
+    "4. FLOOR ROUTING: Use FLOOR_MAP to prefer Treasure Room -> unvisited rooms / Boss -> Trapdoor; backtrack cleanly "
+    "out of cleared dead-ends.\n"
+    "5. STALLED RECOVERY: If `trigger` is `stalled` on a non-essential pickup (credit, push, heart) or a pickup "
+    "surrounded by pits `~` / rocks `R`, ABANDON it immediately and take a passable door instead. Only use `goto_tile` "
+    "when a REQUIRED exit door, free pedestal, or trapdoor is blocked by rocks/blocks (`R`/`B`) — and choose an open `.` "
+    "corridor gap/corner tile AROUND the obstacle (e.g. row 1 or row 7 around a central rock wall, NOT on the far side "
+    "directly behind the wall and NOT your current tile)."
 )
 
 
@@ -138,10 +146,16 @@ class OllamaConfig:
     num_ctx: int = 4096
     num_predict: int = 256
     think: bool | None = False          # False disables unbounded CoT on thinking models; True enables; None omits field
-    timeout_s: float = 30.0
+    think_on_stall: bool = False        # Selective System-2 thinking ONLY on the first N `STALLED` triggers per room
+    max_think_stalls_per_room: int = 2  # Caps System-2 thinking per room so wedged seeds never burn minutes
+    think_num_predict: int = 1536       # Token budget when thinking is active (avoids truncating JSON after <think>)
+    timeout_s: float = 120.0
     max_retries: int = 1
     include_room_map: bool = True
+    room_map_mode: str = "on_stall"     # "always" | "on_stall" | "never"
     include_floor_map: bool = True
+    include_notes: bool = True
+    history_turns: int = 0              # 0 = stateless snapshot-per-call; >0 = rolling multi-turn chat window
     keep_alive: str | None = "10m"
     system_prompt: str | None = None
     raise_on_error: bool = False
@@ -160,10 +174,15 @@ class OllamaConfig:
             "num_ctx": self.num_ctx,
             "num_predict": self.num_predict,
             "think": self.think,
+            "think_on_stall": self.think_on_stall,
+            "think_num_predict": self.think_num_predict,
             "timeout_s": self.timeout_s,
             "max_retries": self.max_retries,
             "include_room_map": self.include_room_map,
+            "room_map_mode": self.room_map_mode,
             "include_floor_map": self.include_floor_map,
+            "include_notes": self.include_notes,
+            "history_turns": self.history_turns,
             "keep_alive": self.keep_alive,
         }
         if self.preset:
@@ -354,16 +373,108 @@ class OllamaClient:
         )
 
 
+_RED_HEART_TYPES = frozenset({"pickup_heart", "pickup_heart_half"})
+_IMPASSABLE_TILES = frozenset({1, 2, 3, 7, 8})  # wall, rock, block, prop, cactus (4=pit handled via floating)
+
+
+def _has_swap_file(snapshot: HippocampusSnapshot) -> bool:
+    for it in snapshot.player.get("items") or ():
+        if isinstance(it, Mapping) and it.get("id") == "swap_file":
+            return True
+        if it == "swap_file":
+            return True
+    return False
+
+
+def _pickup_block_reason(pk: Mapping[str, Any], snapshot: HippocampusSnapshot) -> str | None:
+    """Return a fair human-visible reason why `pk` cannot be collected right now, or `None` if collectible."""
+    ptype = str(pk.get("type", ""))
+    if ptype == "pedestal" and pk.get("item_kind") in (None, "", "empty"):
+        return "pedestal is EMPTY"
+    if ptype == "pickup_chest_open":
+        return "chest is already OPEN"
+    price = int(pk.get("price", 0) or 0)
+    credits = int(snapshot.player.get("credits", 0) or 0)
+    if price > credits:
+        return f"UNAFFORDABLE (costs {price}c, have {credits}c)"
+    if ptype == "pickup_chest_locked" and int(snapshot.player.get("approvals", 0) or 0) <= 0:
+        return "LOCKED chest (have 0 approvals)"
+    if ptype in _RED_HEART_TYPES:
+        hearts_vis = bool(snapshot.player.get("hearts_visible", True))
+        hp = float(snapshot.player.get("health", 0.0))
+        max_hp = float(snapshot.player.get("max_health", 0.0))
+        if hearts_vis and max_hp > 0 and hp >= max_hp - 1e-4 and not _has_swap_file(snapshot):
+            return f"FULL HP ({hp:g}/{max_hp:g})"
+    return None
+
+
+def _summarize_doors(snapshot: HippocampusSnapshot) -> str:
+    rm = snapshot.rooms.get(snapshot.current_room)
+    if rm is None:
+        return "none"
+    approvals = int(snapshot.player.get("approvals", 0) or 0)
+    gx, gy = snapshot.current_room
+    items: list[str] = []
+    for d_name in DOOR_DIRS:
+        info = rm.doors.get(d_name)
+        if not info or not info.get("present"):
+            continue
+        kind = info.get("kind") or "normal"
+        dx, dy = DOOR_STEP[d_name]
+        nb = snapshot.rooms.get((gx + dx, gy + dy))
+        nb_desc = ""
+        if nb is not None:
+            nb_tag = nb.icon or "normal"
+            nb_state = "unvisited" if nb.state == "seen" else ("cleared" if nb.cleared else "visited")
+            nb_desc = f" -> [{gx + dx},{gy + dy}] {nb_tag} ({nb_state})"
+        if info.get("locked"):
+            if approvals > 0:
+                status = f"PASSABLE (LOCKED {kind}; can unlock with {approvals} approval)"
+            else:
+                status = f"BLOCKED (LOCKED {kind}; 0 approvals)"
+        elif info.get("closed"):
+            status = f"BLOCKED (COMBAT-CLOSED {kind})"
+        else:
+            status = f"PASSABLE (OPEN {kind})"
+        items.append(f"  - {d_name}: {status}{nb_desc}")
+    return "\n".join(items) if items else "  (none)"
+
+
+def _summarize_pickups(snapshot: HippocampusSnapshot) -> str:
+    if not snapshot.current_pickups:
+        return "  (none)"
+    lines: list[str] = []
+    for idx, pk in enumerate(snapshot.current_pickups):
+        ptype = str(pk.get("type", "pickup"))
+        tile = pk.get("tile")
+        tile_s = f" @ tile ({tile[0]},{tile[1]})" if tile else ""
+        price = int(pk.get("price", 0) or 0)
+        blocked = _pickup_block_reason(pk, snapshot)
+        status = f"NOT COLLECTIBLE: {blocked}" if blocked else ("FREE" if price == 0 else f"SHOP {price}c (affordable)")
+        if ptype == "pedestal" and pk.get("item_kind") not in (None, "", "empty"):
+            nm = pk.get("item_name") or pk.get("item_id") or "item"
+            tag = f" — {pk['item_tagline']!r}" if pk.get("item_tagline") else ""
+            desc = f" ({pk['item_desc']})" if pk.get("item_desc") else ""
+            lines.append(f"  - [{idx}] PEDESTAL ({pk['item_kind']}): {nm}{tag}{desc}{tile_s} [{status}]")
+        else:
+            lines.append(f"  - [{idx}] {ptype}{tile_s} [{status}]")
+    return "\n".join(lines)
+
+
 def build_user_prompt(
     snapshot: HippocampusSnapshot,
     trigger: WakeTrigger,
     *,
     include_room_map: bool = True,
+    room_map_mode: str = "always",
     include_floor_map: bool = True,
+    include_notes: bool = True,
 ) -> str:
     """Format a `HippocampusSnapshot` + `WakeTrigger` into a compact prompt with unescaped 2D ASCII maps."""
     # Keep multi-line ASCII maps outside JSON so the LLM reads true 2D grids instead of `\n`-escaped strings.
     state = snapshot.to_json_dict(include_room_map=False, include_floor_map=False)
+    if not include_notes:
+        state.pop("notes", None)
 
     # Index room pickups explicitly so `{"action": "pickup", "index": i}` is unambiguous.
     indexed_pickups = []
@@ -373,10 +484,18 @@ def build_user_prompt(
         indexed_pickups.append(entry)
     state["room"]["pickups"] = indexed_pickups
 
-    parts: list[str] = [f"TRIGGER: {trigger.value}"]
+    parts: list[str] = [
+        f"TRIGGER: {trigger.value}",
+        f"DOORS_HERE:\n{_summarize_doors(snapshot)}",
+        f"PICKUPS_HERE:\n{_summarize_pickups(snapshot)}",
+    ]
     if include_floor_map and snapshot.floor_ascii:
         parts.append(f"FLOOR_MAP ({FLOOR_ASCII_LEGEND}):\n{snapshot.floor_ascii}")
-    if include_room_map and snapshot.room_ascii:
+
+    show_room = include_room_map and (
+        room_map_mode == "always" or (room_map_mode == "on_stall" and trigger == WakeTrigger.STALLED)
+    )
+    if show_room and snapshot.room_ascii:
         parts.append(
             f"ROOM_MAP (cols 0..{GRID_COLS - 1}, rows 0..{GRID_ROWS - 1}, 64px/tile; {ROOM_ASCII_LEGEND}):\n"
             f"{snapshot.room_ascii}"
@@ -469,6 +588,9 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         if idx < 0 or idx >= n_pk:
             raise CortexValidationError(f"`pickup` index {idx} out of range (current pickups count: {n_pk})")
         pk = snapshot.current_pickups[idx]
+        block_reason = _pickup_block_reason(pk, snapshot)
+        if block_reason is not None:
+            raise CortexValidationError(f"`pickup` index {idx} cannot be collected: {block_reason}")
         ptype = str(pk.get("type", "pickup"))
         if ptype == "trapdoor":
             t_kind = "trapdoor"
@@ -500,6 +622,16 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
             raise CortexValidationError(
                 f"`goto_tile` ({col}, {row}) out of bounds [0..{GRID_COLS - 1}] x [0..{GRID_ROWS - 1}]"
             )
+        p_tile = snapshot.player.get("tile")
+        if p_tile and len(p_tile) == 2 and (col, row) == (int(p_tile[0]), int(p_tile[1])):
+            raise CortexValidationError(f"`goto_tile` ({col}, {row}) is already the player's current tile")
+        if snapshot.room_tiles and row < len(snapshot.room_tiles) and col < len(snapshot.room_tiles[row]):
+            t_cls = int(snapshot.room_tiles[row][col])
+            floating = bool(snapshot.player.get("floating", False))
+            if t_cls in _IMPASSABLE_TILES or (t_cls == 4 and not floating):
+                raise CortexValidationError(
+                    f"`goto_tile` ({col}, {row}) is impassable (tile class {t_cls}); pick an open `.` floor tile"
+                )
         tx, ty = tile_to_px(col, row)
         return CortexDecision(
             Intent.goto_point(tx, ty, label=f"tile:{col},{row}", target_kind="point", reason=reason or f"tile {col},{row}"),
@@ -538,6 +670,7 @@ class OllamaCortexStats:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latencies_ms: list[float] = field(default_factory=list)
+    last_http_error: str = ""
 
     def summary(self) -> dict[str, Any]:
         if self.latencies_ms:
@@ -548,7 +681,7 @@ class OllamaCortexStats:
             total_s = float(arr.sum() / 1000.0)
         else:
             p50 = p95 = mean = total_s = 0.0
-        return {
+        out: dict[str, Any] = {
             "calls": self.calls,
             "retries": self.retries,
             "schema_errors": self.schema_errors,
@@ -561,6 +694,9 @@ class OllamaCortexStats:
             "latency_ms_p95": round(p95, 1),
             "total_llm_s": round(total_s, 2),
         }
+        if self.last_http_error:
+            out["last_http_error"] = self.last_http_error
+        return out
 
 
 def _minimal_safe_fallback(snapshot: HippocampusSnapshot, error: str) -> CortexDecision:
@@ -586,28 +722,34 @@ class OllamaCortex:
         self.client: ChatTransport = client or OllamaClient(self.config.resolved_base_url())
         self.stats = OllamaCortexStats()
         self.trace: list[dict[str, Any]] = []
+        self._chat_history: deque[tuple[str, str]] = deque(maxlen=max(0, int(self.config.history_turns)))
 
     def reset(self) -> None:
-        # Per-episode memory lives in `Hippocampus` (passed in every snapshot), so `OllamaCortex` stays clean.
-        pass
+        self._chat_history.clear()
 
     def plan(self, snapshot: HippocampusSnapshot, trigger: WakeTrigger) -> CortexDecision:
         system_prompt = self.config.system_prompt or DEFAULT_SYSTEM_PROMPT
+        schema = build_response_schema(include_notes=self.config.include_notes)
         user_prompt = build_user_prompt(
             snapshot,
             trigger,
             include_room_map=self.config.include_room_map,
+            room_map_mode=self.config.room_map_mode,
             include_floor_map=self.config.include_floor_map,
+            include_notes=self.config.include_notes,
         )
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        options: dict[str, Any] = {
-            "temperature": self.config.temperature,
-            "num_ctx": self.config.num_ctx,
-            "num_predict": self.config.num_predict,
-        }
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        if self.config.history_turns > 0:
+            for prev_u, prev_a in self._chat_history:
+                messages.append({"role": "user", "content": prev_u})
+                messages.append({"role": "assistant", "content": prev_a})
+        messages.append({"role": "user", "content": user_prompt})
+        use_stall_think = (
+            self.config.think_on_stall
+            and trigger == WakeTrigger.STALLED
+            and len(snapshot.stalled_in_room) <= max(1, int(self.config.max_think_stalls_per_room))
+        )
+        base_think = True if use_stall_think else self.config.think
 
         last_err = ""
         last_raw = ""
@@ -618,18 +760,31 @@ class OllamaCortex:
             if attempt > 0:
                 self.stats.retries += 1
             self.stats.calls += 1
+            # On retries, fall back to fast non-thinking mode so validation/overflow retries never stall.
+            call_think = False if (attempt > 0 and base_think is True) else base_think
+            call_predict = (
+                max(int(self.config.num_predict), int(self.config.think_num_predict))
+                if call_think is True
+                else self.config.num_predict
+            )
+            options: dict[str, Any] = {
+                "temperature": self.config.temperature,
+                "num_ctx": self.config.num_ctx,
+                "num_predict": call_predict,
+            }
             try:
                 res = self.client.chat(
                     model=self.config.model,
                     messages=messages,
-                    format_schema=CORTEX_RESPONSE_SCHEMA,
+                    format_schema=schema,
                     options=options,
-                    think=self.config.think,
+                    think=call_think,
                     keep_alive=self.config.keep_alive,
                     timeout_s=self.config.timeout_s,
                 )
             except OllamaError as exc:
                 self.stats.http_errors += 1
+                self.stats.last_http_error = str(exc)[:240]
                 last_err = str(exc)
                 if self.config.raise_on_error:
                     raise
@@ -643,6 +798,16 @@ class OllamaCortex:
 
             try:
                 decision = parse_cortex_response(res.content, snapshot)
+                if not self.config.include_notes:
+                    decision = CortexDecision(decision.intent, notes=None)
+                if self.config.history_turns > 0:
+                    # Store compact summary + accepted assistant JSON to keep rolling multi-turn context bounded.
+                    compact_u = (
+                        f"TRIGGER:{trigger.value} room={list(snapshot.current_room)} "
+                        f"enemies={snapshot.current_enemies_total} hp={snapshot.player.get('health')}/{snapshot.player.get('max_health')} "
+                        f"credits={snapshot.player.get('credits')} approvals={snapshot.player.get('approvals')}"
+                    )
+                    self._chat_history.append((compact_u, res.content))
                 if self.config.record_trace:
                     self.trace.append({
                         "step": snapshot.decision_idx,
@@ -661,14 +826,23 @@ class OllamaCortex:
                 self.stats.schema_errors += 1
                 last_err = str(exc)
                 if attempt + 1 < attempts:
-                    messages.append({"role": "assistant", "content": res.content})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            f"Invalid decision: {last_err}. "
-                            "Reply ONLY with a corrected JSON object matching the schema and current valid state."
-                        ),
-                    })
+                    if res.content.strip():
+                        messages.append({"role": "assistant", "content": res.content})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                f"Invalid decision: {last_err}. "
+                                "Reply ONLY with a corrected JSON object matching the schema and current valid state."
+                            ),
+                        })
+                    else:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Your previous reply was empty (thinking budget exceeded). "
+                                "Reply immediately with ONLY a valid JSON action object."
+                            ),
+                        })
                 elif self.config.raise_on_error:
                     raise
 
@@ -703,10 +877,16 @@ _OLLAMA_CFG_KEYS = frozenset({
     "num_ctx",
     "num_predict",
     "think",
+    "think_on_stall",
+    "max_think_stalls_per_room",
+    "think_num_predict",
     "timeout_s",
     "max_retries",
     "include_room_map",
+    "room_map_mode",
     "include_floor_map",
+    "include_notes",
+    "history_turns",
     "keep_alive",
     "system_prompt",
     "raise_on_error",

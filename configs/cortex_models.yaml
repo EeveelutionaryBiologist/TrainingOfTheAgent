@@ -1,0 +1,78 @@
+# Supported local LLM registry & allow-list for Cortex v2 (Ollama backend).
+#
+# Model identity lives ONLY in this config (never baked into Cortex / TwoLayerPolicy code).
+# You can pass any of the following to `bota-agent eval --policy ollama:<ckpt>:<model>[:det]`:
+#   1. A preset name from `models:` below (e.g. `qwen-27b` or `gemma4-26b-a4b`)
+#   2. A local downloaded `.gguf` file path (auto-imported into Ollama via `FROM <path>`)
+#   3. Any pulled Ollama model tag (e.g. `gemma4:26b`, `qwen3.8:27b-q4_K_M`)
+#
+# Use `--cortex-strict` on `bota-agent eval` to enforce that tags and `.gguf` files match
+# this allow-list.
+
+defaults:
+  base_url: null            # null -> $OLLAMA_HOST or http://localhost:11434
+  temperature: 0.0
+  num_ctx: 8192             # comfortable headroom for 10+ room graphs + ROOM_MAP + thinking without overflow
+  num_predict: 256
+  think: false              # graceful auto-fallback if a model doesn't support Ollama `think`
+  think_on_stall: false     # selective System-2 thinking ONLY on the first N `STALLED` triggers per room
+  max_think_stalls_per_room: 2
+  think_num_predict: 1536
+  timeout_s: 120.0          # generous budget for 26B-27B cold model swap / first call
+  max_retries: 1
+  include_room_map: true
+  room_map_mode: "on_stall" # "always" | "on_stall" | "never" — on_stall cuts latency 20-26% & reduces room-noise!
+  include_floor_map: true
+  include_notes: true
+  history_turns: 0          # 0 = stateless snapshot-per-call; >0 = rolling multi-turn chat window
+  keep_alive: "10m"
+  cerebellum_device: "cpu"  # keeps 100% of RTX 4090 VRAM free for 26B-27B Q4_K_M weights + KV
+
+models:
+  qwen-27b:
+    ollama_model: "qwen3.8:27b"
+    ollama_tag_patterns:
+      - "qwen3.8:27b*"
+      - "qwen3.5:27b*"
+      - "qwen*27b*"
+    gguf_filename_patterns:
+      - "*qwen*27b*.gguf"
+    gguf_path: null         # optional: pin a local downloaded .gguf path for this preset
+    think: false
+    think_on_stall: true    # solves 16/16 Stage-A incl. ASCII rock-bunker detours while keeping normal calls ~580ms!
+    num_ctx: 8192
+    num_predict: 256
+    timeout_s: 120.0
+    notes: "Heavy dense 27B Q4_K_M capability ceiling (~17 GB VRAM); selective think on STALLED"
+
+  gemma4-26b-a4b:
+    ollama_model: "gemma4:26b"
+    ollama_tag_patterns:
+      - "gemma4:26b*"
+      - "gemma4*a4b*"
+      - "gemma*26b*"
+    gguf_filename_patterns:
+      - "*gemma*26b*.gguf"
+      - "*gemma*a4b*.gguf"
+    gguf_path: null         # optional: pin a local downloaded .gguf path for this preset
+    think: false
+    think_on_stall: false   # gemma4 think=True regressed latency & schema stability in Stage-A ablation
+    num_ctx: 8192
+    num_predict: 256
+    timeout_s: 120.0
+    notes: "MoE 26B total / 4B active Q4_K_M (~16 GB VRAM, ~260ms/call decode)"
+
+  glm-4.7-flash:
+    ollama_model: "GLM-4.7-flash:latest"
+    ollama_tag_patterns:
+      - "glm-4.7-flash*"
+      - "glm*flash*"
+    gguf_filename_patterns:
+      - "*glm*flash*.gguf"
+    gguf_path: null
+    think: false
+    think_on_stall: false
+    num_ctx: 8192
+    num_predict: 256
+    timeout_s: 120.0
+    notes: "Fast lightweight bonus contender (~250ms/call, 15/16 Stage-A)"

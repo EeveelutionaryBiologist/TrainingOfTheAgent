@@ -37,6 +37,7 @@ from .model import (
     P_CREDITS,
     P_DMG,
     P_FIRE_RATE,
+    P_FLOAT,
     P_FRESH,
     P_GUARD,
     P_HEARTS_VIS,
@@ -321,6 +322,8 @@ class HippocampusSnapshot:
     notes: str
     room_ascii: str = ""
     floor_ascii: str = ""
+    room_tiles: tuple[tuple[int, ...], ...] = ()
+    stalled_in_room: tuple[str, ...] = ()
 
     def to_json_dict(self, *, include_room_map: bool = True, include_floor_map: bool = True) -> dict[str, Any]:
         """Compact, LLM-friendly structured JSON dictionary (100% fair state)."""
@@ -346,6 +349,14 @@ class HippocampusSnapshot:
             else {},
             "active_intent": self.active_intent.to_dict() if self.active_intent else None,
         }
+        if self.stalled_in_room:
+            # Compact deduplicated stall summary (prevents unbounded JSON growth on wedged rooms)
+            counts: dict[str, int] = {}
+            for lbl in self.stalled_in_room:
+                counts[lbl] = counts.get(lbl, 0) + 1
+            room_dict["stalled_in_room"] = [
+                f"{lbl} (x{n})" if n > 1 else lbl for lbl, n in counts.items()
+            ]
         if include_room_map and self.room_ascii:
             room_dict["grid_size"] = [GRID_COLS, GRID_ROWS]
             room_dict["tile_px"] = int(TILE_PX)
@@ -460,6 +471,7 @@ class Hippocampus:
         self._last_tiles: np.ndarray | None = None
         self._last_enemies: np.ndarray | None = None
         self._last_enemy_mask: np.ndarray | None = None
+        self._stalled_in_room: list[str] = []
 
     def _ensure_room(self, coord: tuple[int, int]) -> RoomMemory:
         rm = self.rooms.get(coord)
@@ -716,6 +728,7 @@ class Hippocampus:
             self.current_room = (0, 0)
             self.rooms.clear()
             self._damage_in_room = 0.0
+            self._stalled_in_room.clear()
             room_entered = True
         else:
             self.decision_idx += 1
@@ -723,6 +736,7 @@ class Hippocampus:
             if step is not None:
                 self.current_room = (self.current_room[0] + step[0], self.current_room[1] + step[1])
                 self._damage_in_room = 0.0
+                self._stalled_in_room.clear()
                 room_entered = True
 
         # Track visible damage deltas
@@ -764,6 +778,7 @@ class Hippocampus:
             "x": round(px, 1),
             "y": round(py, 1),
             "tile": [pc, pr],
+            "floating": bool(pl[P_FLOAT] > 0.5),
             "hearts_visible": hearts_vis,
             "health": hp,
             "max_health": max_hp,
@@ -816,6 +831,9 @@ class Hippocampus:
                 self._last_progress_decision = self.decision_idx
             elif (self.decision_idx - self._last_progress_decision) >= self.stall_decisions:
                 trigger = WakeTrigger.STALLED
+                lbl = self.active_intent.label or self.active_intent.target_kind
+                if lbl:
+                    self._stalled_in_room.append(lbl)
 
         # Close previous decision record if waking up
         if trigger is not None and not episode_start:
@@ -874,6 +892,9 @@ class Hippocampus:
                 enemy_mask=self._last_enemy_mask,
             )
             floor_ascii = render_floor_ascii(self.rooms, self.current_room)
+        room_tiles: tuple[tuple[int, ...], ...] = ()
+        if self._last_tiles is not None and self._last_tiles.shape == (GRID_ROWS, GRID_COLS):
+            room_tiles = tuple(tuple(int(x) for x in row) for row in self._last_tiles)
         return HippocampusSnapshot(
             depth=self.depth,
             clock_s=self.clock_s,
@@ -889,4 +910,6 @@ class Hippocampus:
             notes=self.notes,
             room_ascii=room_ascii,
             floor_ascii=floor_ascii,
+            room_tiles=room_tiles,
+            stalled_in_room=tuple(self._stalled_in_room),
         )

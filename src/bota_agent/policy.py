@@ -57,6 +57,10 @@ class Policy:
         """What identifies this policy in results (name and parameters)."""
         return {"name": self.name}
 
+    def metrics(self, state: Any) -> dict[str, Any] | None:
+        """Optional runtime telemetry collected during evaluation (e.g. Cortex call/latency stats)."""
+        return None
+
 
 class NullPolicy(Policy):
     """Does nothing: no movement, no shots, no Force Push, no active item."""

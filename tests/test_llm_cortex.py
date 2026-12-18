@@ -449,8 +449,52 @@ def test_item_catalog_text_in_hippocampus_and_strategy_only_notes():
     # Scratchpad instructions explicitly restrict `notes` to strategy only (no fact duplication)
     assert "STRATEGY-ONLY" in DEFAULT_SYSTEM_PROMPT
     assert "NEVER write factual state" in DEFAULT_SYSTEM_PROMPT
-    notes_desc = CORTEX_RESPONSE_SCHEMA["properties"]["notes"]["description"]
+    notes_desc = CORTEX_RESPONSE_SCHEMA["oneOf"][0]["properties"]["notes"]["description"]
     assert "Strategy-only" in notes_desc and "Never restate" in notes_desc
+
+
+def test_fair_legality_validators_and_rolling_history():
+    """Validator rejects empty pedestals, unaffordable shop items, full-HP hearts, and impassable/self tiles; rolling history works."""
+    from bota_agent.cortex_bench import build_stage_a_suite, run_stage_a_benchmark
+
+    suite = {bc.name: bc for bc in build_stage_a_suite()}
+    # 1. Empty pedestal rejected
+    with pytest.raises(CortexValidationError, match="EMPTY"):
+        parse_cortex_response('{"reason":"grab","action":"pickup","index":0}', suite["05_ignore_empty_pedestal"].snapshot)
+    # 2. Unaffordable shop pedestal & full-HP shop heart rejected
+    with pytest.raises(CortexValidationError, match="UNAFFORDABLE"):
+        parse_cortex_response('{"reason":"buy","action":"pickup","index":0}', suite["10_shop_unaffordable_exit"].snapshot)
+    with pytest.raises(CortexValidationError, match="UNAFFORDABLE"):
+        parse_cortex_response('{"reason":"heart","action":"pickup","index":1}', suite["10_shop_unaffordable_exit"].snapshot)
+    # 3. Impassable rock tile & player's own tile rejected on goto_tile
+    rock_snap = suite["15_stalled_rock_detour_to_door"].snapshot
+    with pytest.raises(CortexValidationError, match="impassable"):
+        parse_cortex_response('{"reason":"rock","action":"goto_tile","col":6,"row":4}', rock_snap)
+    with pytest.raises(CortexValidationError, match="current tile"):
+        parse_cortex_response('{"reason":"here","action":"goto_tile","col":3,"row":4}', rock_snap)
+    # Valid open corridor tile passes cleanly
+    ok_dec = parse_cortex_response('{"reason":"go around","action":"goto_tile","col":6,"row":1}', rock_snap)
+    assert ok_dec.intent.label == "tile:6,1"
+
+    # 4. Rolling multi-turn chat window appends compact history and clears on reset()
+    tx = _FakeTransport([
+        '{"reason":"fight","action":"combat"}',
+        '{"reason":"fight again","action":"combat"}',
+        '{"reason":"fresh ep","action":"combat"}',
+    ])
+    c = OllamaCortex(OllamaConfig(model="m", history_turns=2), client=tx)
+    s = suite["01_combat_normal"].snapshot
+    c.plan(s, WakeTrigger.ROOM_ENTERED)
+    c.plan(s, WakeTrigger.DAMAGE_SPIKE)
+    assert len(tx.calls[0]["messages"]) == 2
+    assert len(tx.calls[1]["messages"]) == 4  # system + 1 prev turn (u,a) + current user
+    c.reset()
+    c.plan(s, WakeTrigger.EPISODE_START)
+    assert len(tx.calls[2]["messages"]) == 2
+
+    # 5. Stage-A offline benchmark runs cleanly on AlgorithmicCortex
+    rep = run_stage_a_benchmark(lambda: __import__("bota_agent.cortex", fromlist=["AlgorithmicCortex"]).AlgorithmicCortex())
+    assert rep["total"] == 16 and rep["passed"] == 14
 
 
 def test_cortex_model_registry_gguf_import_and_strict_allowlist(tmp_path):
@@ -466,7 +510,7 @@ def test_cortex_model_registry_gguf_import_and_strict_allowlist(tmp_path):
     assert res_q.preset == "qwen-27b"
     assert res_q.cerebellum_device == "cpu"
     assert "27b" in res_q.config.model.lower()
-    assert res_q.config.timeout_s == 90.0
+    assert res_q.config.timeout_s == 120.0
 
     res_g = resolve_cortex_model("gemma4-26b-a4b")
     assert res_g.preset == "gemma4-26b-a4b"

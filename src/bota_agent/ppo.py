@@ -227,7 +227,10 @@ def load_llm_two_layer_policy(
     base_url: str | None = None,
     think: bool | None = None,
     include_room_map: bool | None = None,
+    room_map_mode: str | None = None,
     include_floor_map: bool | None = None,
+    include_notes: bool | None = None,
+    history_turns: int | None = None,
     device: str | torch.device | None = None,
     deterministic: bool = False,
     seed: int = 0,
@@ -247,10 +250,18 @@ def load_llm_two_layer_policy(
         overrides["base_url"] = base_url
     if think is not None:
         overrides["think"] = think
+        if think is True:
+            overrides["num_predict"] = 1024
     if include_room_map is not None:
         overrides["include_room_map"] = include_room_map
+    if room_map_mode is not None:
+        overrides["room_map_mode"] = room_map_mode
     if include_floor_map is not None:
         overrides["include_floor_map"] = include_floor_map
+    if include_notes is not None:
+        overrides["include_notes"] = include_notes
+    if history_turns is not None:
+        overrides["history_turns"] = int(history_turns)
 
     resolved = resolve_cortex_model(
         model,
