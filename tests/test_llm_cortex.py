@@ -218,9 +218,11 @@ def _make_sample_snapshot(*, approvals: int = 0) -> Any:
 def test_parse_cortex_response_valid_and_invalid():
     snap = _make_sample_snapshot(approvals=0)
 
-    # 1. combat
+    # 1. combat + empty/whitespace notes treated as no-op (do not wipe existing strategy notes)
     d = parse_cortex_response('{"action":"combat","reason":"clear enemies","notes":"keep range"}', snap)
     assert d.intent.mode == IntentMode.COMBAT and d.notes == "keep range"
+    d_empty = parse_cortex_response('{"action":"combat","reason":"clear","notes":"   "}', snap)
+    assert d_empty.notes is None
 
     # 2. exit_door (open right door)
     d = parse_cortex_response('```json\n{"action":"exit_door","dir":"right","reason":"explore"}\n```', snap)

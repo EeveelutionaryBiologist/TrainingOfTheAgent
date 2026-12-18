@@ -842,7 +842,9 @@ class Hippocampus:
             self._best_dist = float("inf")
 
         if notes is not None:
-            self.notes = str(notes)[: self.max_notes_chars]
+            cleaned = str(notes).strip()
+            if cleaned:
+                self.notes = cleaned[: self.max_notes_chars]
 
         self.recent_history.append(
             DecisionRecord(

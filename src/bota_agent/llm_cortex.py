@@ -442,7 +442,8 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
     action = str(obj.get("action", "")).strip().lower()
     reason = str(obj.get("reason", "")).strip()[:160]
     notes_raw = obj.get("notes", None)
-    notes = str(notes_raw) if notes_raw is not None else None
+    notes_clean = str(notes_raw).strip() if notes_raw is not None else ""
+    notes = notes_clean if notes_clean else None
 
     if action == "combat":
         label = "fight_boss" if snapshot.boss_bar else "clear_room"
