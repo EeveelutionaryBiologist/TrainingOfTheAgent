@@ -1174,6 +1174,67 @@ All runs stored under `runs/eval/cortex_v2_showdown/` with 10 watchable recordin
      - **Option A:** One targeted **`Cerebellum v4` pass** (fix `active_emb` OOD by equipping active items in training + C-bunker/trapdoor polish) → immediately unlocks higher Floor-1 win rates (`35–50%+`) across ALL `Cortex` backends AND prepares `COMBAT_KITE` / `COMBAT_AGGRO` tactical modes!
      - **Option B:** Push `Cortex v2` further (re-verify `qwen3.8:27b` at `num_ctx=8192`, test `n = 100` eval on `gemma4:26b` vs `AlgorithmicCortex`, or start async background-thread `Cortex` / Floor-2 `obs_v6` progression!).
 
+---
+
+## Entry 18 — 2026-12-19: `Cortex` Decision Logging + `Cerebellum v4` (`goal1_v3_obs_v5.pt`) — Floor-1 Clears Leap `18.6% → 48.8%` (500 Seeds) & `gemma4:26b` Hits `53.3%`!
+
+### 1. Per-Decision `Cortex` Trace Logging & Merge to `main`
+
+- **Merged `cortex-v2-iter` → `main`** (`3941324`, fast-forward).
+- **Added persistent `cortex_decisions.jsonl` logging** (`policy.py`, `cortex.py`, `llm_cortex.py`, `evaluate.py`, `USAGE.md`, `tests/test_llm_cortex.py`):
+  - Every `TwoLayerPolicy` (`two_layer:` and `ollama:`) evaluation now writes `cortex_decisions.jsonl` alongside `episodes.jsonl` and `summary.json`, recording `seed`, `env_index`, `decision_idx`, `clock_s`, `room`, `trigger`, `enemies_total`, `hp`/`max_hp`, `credits`, `approvals`, `intent`, `notes`, and per-call LLM latency/retry/fallback metadata.
+- **Selective `thinking=True` note:** Kept `think_on_stall` in reserve for targeted use later — Entry 17 showed its main cost was latency (and schema fragility on smaller models), not lack of reasoning value.
+
+### 2. `Cerebellum v4` Design (`branch: cerebellum-v4`, `configs/goal1_cerebellum_v4.yaml`)
+
+Directly targeted the two exact bottlenecks diagnosed in Entry 17:
+1. **Overly risky combat ("flying too close to the sun/enemy", `46.8–56.7%` Floor-1 death rate):**
+   - **`Reward v5`** (`src/bota_agent/tasks.py`): raised `damage_taken_penalty: 0.6 → 1.1`, `clean_hp_bonus: 1.8 → 2.4`, and added **`hitless_bonus: 1.2`** (paid on 0-damage `room_clear`/`boss_kill` and Bucket-4 entered-room clears) — tripling the net cost of taking a single hit in a 6-HP room (`-0.90 → -2.70`).
+   - **Gentle radial `COMBAT` standoff shaping** (`danger_close_px: 88.0`, `danger_close_penalty: 0.015`, fair `obs_v5` enemy positions & radii `88 + r`, inactive during `GOTO_POINT` or invulnerability): gives a smooth gradient to kite at safe range rather than hugging enemies.
+   - **Higher low-HP mortality pressure & room-combat share:** `low_hp_prob: 0.40 → 0.55` (also applied in Bucket 5), `weights: [0.34, 0.14, 0.12, 0.02, 0.26, 0.12]`.
+2. **`active_emb(1..5)` OOD stall trap & denied-action spam (`36.6 denied/ep`):**
+   - Added **`active_item_prob: 0.30`** (all 5 Floor-1 active items: `regenerate_response`, `stop_generating`, `rm_rf`, `compact`, `ctrl_z`) and **`passive_item_prob: 0.20`** (14 reviewed Floor-1 passives) across combat & navigation buckets, plus **`denied_penalty: 0.015`** on `events.denied` (and fixed `nav_push_penalty` event indexing in `step_goal_reward`).
+3. **Maze & post-boss trapdoor/pedestal polish:**
+   - Bumped `maze_nav_prob: 0.50 → 0.60` and added `boss_waypoint_prob: 0.45` on `SPECIAL_LAYOUTS` targeting exact boss pedestal `(480, 224)` and trapdoor `(480, 352)` coordinates.
+- **Training:** Warm-started from `checkpoints/goal1_v2_obs_v5.pt`, `3.50M` decisions (`245` updates, `112` envs / `14` workers on RTX 4090, `~6.2k dec/s`, **23m 30s** wall, 0 faults). Exported weights-only milestone **`checkpoints/goal1_v3_obs_v5.pt`** (`3.26 MB`). Verified with **94/94 Python** & **61/61 JS** tests.
+
+### 3. Training Curve & Built-In Combat / Boss Evals (`goal1_cerebellum_v4`, `u0245` = 200 eps)
+
+| Update (Dec) | `full_run_floor1` Win % | `boss_stakeholder` (Hitless %) | `boss_monolith` (Hitless %) | `mixed_room` (Hitless %) | `ranged_enemies` (Hitless %) |
+|---|---:|---:|---:|---:|---:|
+| `u0049` (0.70M, n=60) | 15.0% | 100.0% (43.3%) | 93.3% (20.0%) | 96.7% (8.3%) | 100.0% (16.7%) |
+| `u0098` (1.40M, n=60) | 31.7% | 100.0% (63.3%) | 95.0% (25.0%) | 100.0% (23.3%) | 100.0% (15.0%) |
+| `u0147` (2.10M, n=60) | 33.3% | 100.0% (71.7%) | 93.3% (21.7%) | 100.0% (23.3%) | 100.0% (36.7%) |
+| `u0196` (2.80M, n=60) | 35.0% | 100.0% (83.3%) | 100.0% (40.0%) | 100.0% (18.3%) | 100.0% (28.3%) |
+| **`u0245` (3.50M, n=200)** | **46.0%** | **100.0% (76.5%, `0.30 dmg`)** | **98.5% (36.5%, `1.20 dmg`)** | **100.0% (27.0%, `1.08 dmg`)** | **100.0% (32.5%, `1.02 dmg`)** |
+
+Zero-shot carryover spot-check (`n = 60`, `runs/eval/goal1_v3_carryover/`):
+- **`floor2_unseen`:** **95.0%** win (`57/60`), **1.7%** death (`1/60`), `0.93 dmg/ep`, `9.4 s` median (unseen Floor-2 enemies).
+- **`boss_infinite_loop`:** `0.0%` (`100%` death, as expected for an untrained multi-segment boss whose sprite embedding has never received a gradient).
+
+### 4. Official 500-Seed Floor-1 Benchmark & 30-Seed Live LLM Showdown (`goal1_v3_obs_v5.pt`)
+
+| Eval (`full_run_floor1`, unmodified Floor 1) | `floor_exit` Win % (95% CI) | Boss Kill % | Conv % | Death % | Timeout % | Med Clear | Dmg/ep | Denied/ep | Actives/ep |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **500 seeds — `BFS` + `v2` (prev)** | 18.6% [15.4–22.2] | 26.2% | 71.0% | 46.8% | 34.6% | — | — | — | — |
+| **500 seeds — `BFS` + `v3` (`Cerebellum v4`)** | **48.8%** [44.4–53.2] | **58.4%** | **83.6%** | **16.6%** | 34.6% | 116.9 s | 4.13 | 17.38 | 0.12 |
+| 30 seeds (`EVAL-F1-0000..29`) — `BFS` + `v2` | 23.3% (7/30) | 30.0% | 77.8% | 50.0% | 26.7% | 97.2 s | — | 36.60 | — |
+| **30 seeds — `BFS` + `v3`** | **53.3%** (16/30) | **60.0%** | 88.9% | **6.7%** (2/30) | 40.0% | 111.7 s | 3.40 | **1.33** | 0.17 |
+| 30 seeds — `gemma4:26b` + `v2` (prev) | 26.7% (8/30) | 30.0% | 88.9% | 56.7% | 16.7% | 89.4 s | — | 3.50 | — |
+| **30 seeds — `gemma4:26b` + `v3`** | **53.3%** (16/30) | 56.7% | **94.1%** | **13.3%** (4/30) | **33.3%** | **93.0 s** | **3.23** | **1.70** | 0.17 |
+
+*`gemma4:26b` + `v3` LLM telemetry (`runs/eval/cerebellum_v4_showdown/gemma4_v3/`): `1,450` decisions logged to `cortex_decisions.jsonl` (`1,476` LLM calls, `26` retries, `0` HTTP errors, `1` fallback = `0.07%`, `p50 = 435 ms`, `p95 = 551 ms`, `44` live `goto_tile` stall detours).*
+
+### 5. Key Takeaways & What's Left
+
+1. **Safe-kiting + hitless shaping worked dramatically:** Floor-1 mortality plunged **~3×** on 500 seeds (`46.8% → 16.6%`) and **>4×** with `gemma4:26b` (`56.7% → 13.3%`), pushing 500-seed Floor-1 clears from **`18.6% → 48.8%`** (`244/500`) and `gemma4:26b` 30-seed clears from **`26.7% → 53.3%`** (`16/30`). Boss precision also jumped to **76.5% hitless** on Stakeholder and **36.5% hitless** on Monolith!
+2. **`active_emb` OOD trap cured:** `denied/ep` dropped **27×** on the 30-seed BFS suite (`36.6 → 1.33`), `Cerebellum` now actively uses charged items (`0.12–0.17/ep`), and boss-kill → `floor_exit` conversion climbed to **83.6% (500-seed BFS)** and **94.1% (`16/17` on `gemma4:26b`)**.
+3. **The ONE remaining Floor-1 bottleneck is cleared-room rock/pit wedging (`33–35%` timeouts):**
+   - `cortex_decisions.jsonl` makes the diagnosis crystal clear: almost every remaining timeout is `Cerebellum` repeatedly stalling (`70–89` stalls) inside a single generated obstacle room trying to reach a door (e.g., `EVAL-F1-0001` room `[3, -1]` stalled both BFS and `gemma4:26b`).
+   - Notably, `BFS` and `gemma4:26b` are strongly complementary on the 30 seeds (`9` both, `7` Gemma-only, `7` BFS-only = **23/30 = 76.7% union**), and `gemma4:26b` clears **18.7 s faster** (`93.0 s` vs `111.7 s`) with **lower damage (`3.23` vs `3.40`)** and **fewer timeouts (`33.3%` vs `40.0%`)**.
+   - **Next natural lever:** Either a dedicated generated-room rock-escape / waypoint-following pass (or giving `Hippocampus`/`Cortex` a fair shortest-path intermediate waypoint helper when `STALLED` twice on the same door) should push Floor-1 clears straight past **70–80%+**!
+
+
 
 
 
