@@ -53,12 +53,22 @@ MAZE_NAV_LAYOUTS = (
     "rock_bands", "zigzag_blocks", "pit_cross", "pit_moat", "snake_pits",
     "rock_ring", "pit_lanes", "generated",
 )
+ACTIVE_ITEMS = (
+    "regenerate_response", "stop_generating", "rm_rf", "compact", "ctrl_z",
+)
+FLOOR1_PASSIVES = (
+    "cold_brew", "extra_gpu", "mech_keyboard", "stack_overflow",
+    "context_window", "prompt_caching", "tab_completion", "monorepo",
+    "chain_of_thought", "confident_hallucination", "linter", "dark_mode",
+    "rubber_duck", "unit_tests",
+)
+BOSS_ROOM_POINTS = ((480.0, 224.0), (480.0, 352.0))  # boss pedestal & trapdoor coordinates
 DOORS = ("up", "right", "down", "left")
 
 
 @dataclass(frozen=True)
 class RewardConfig:
-    """Versioned Goal 0 reward parameters (recorded with every training run and checkpoint)."""
+    """Versioned Goal 0 / Goal 1 reward parameters (recorded with every training run and checkpoint)."""
 
     version: int = 1
     gamma: float = 0.996                  # must match PPO gamma for exact potential-based invariance
@@ -67,7 +77,9 @@ class RewardConfig:
     kill_bonus: float = 0.0               # 0.0 prevents spawner farming
     clear_bonus: float = 3.0              # terminal win bonus on room_clear / boss_kill
     clean_hp_bonus: float = 1.2           # scaled by clamp(health / max_health, 0, 1) on win (= +0.2/half-heart at 6 HP)
+    hitless_bonus: float = 0.0            # extra terminal bonus on room_clear / boss_kill with 0 damage taken in episode
     damage_taken_penalty: float = 0.4     # per half-heart lost
+    denied_penalty: float = 0.0           # penalty per refused action (`events.denied`, e.g. uncharged active / 0 pushes)
     death_penalty: float = 4.0            # flat death penalty
     timeout_penalty: float = 0.0          # optional terminal penalty on time_limit (0.0 = truncated bootstrap)
     time_penalty: float = 0.001           # per decision (~-0.9 over a 60 s timeout)
@@ -89,12 +101,14 @@ class BaseCombatTask(Task):
         self._init_hp: np.ndarray | None = None
         self._prev_phi: np.ndarray | None = None
         self._pot_scale: np.ndarray | None = None
+        self._ep_damage: np.ndarray | None = None
 
     def _ensure_buffers(self, n: int) -> None:
         if self._init_hp is None or len(self._init_hp) != n:
             self._init_hp = np.ones(n, dtype=np.float64)
             self._prev_phi = np.zeros(n, dtype=np.float64)
             self._pot_scale = np.full(n, float(self.reward_cfg.hp_potential), dtype=np.float64)
+            self._ep_damage = np.zeros(n, dtype=np.float64)
 
     def _scale_for_boss_max(self, boss_hp_max: np.ndarray | None, n: int) -> np.ndarray:
         rc = self.reward_cfg
@@ -111,9 +125,11 @@ class BaseCombatTask(Task):
         n = len(probe)
         self._ensure_buffers(n)
         assert self._init_hp is not None and self._prev_phi is not None and self._pot_scale is not None
+        assert self._ep_damage is not None
         m = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
         self._init_hp[m] = np.maximum(probe[m, idx_hp].astype(np.float64), 1.0)
         self._prev_phi[m] = 0.0
+        self._ep_damage[m] = 0.0
         boss_col = probe[m, idx_boss].astype(np.float64) if idx_boss is not None else None
         self._pot_scale[m] = self._scale_for_boss_max(boss_col, int(m.sum()))
 
@@ -129,11 +145,13 @@ class BaseCombatTask(Task):
         first_call = self._init_hp is None or len(self._init_hp) != n
         self._ensure_buffers(n)
         assert self._init_hp is not None and self._prev_phi is not None and self._pot_scale is not None
+        assert self._ep_damage is not None
 
         if first_call:
             # Fallback if caller stepped without calling on_reset(): reconstruct initial HP from step 0.
             self._init_hp[:] = np.maximum(enemy_hp + step.events.damage_dealt.astype(np.float64), 1.0)
             self._prev_phi[:] = 0.0
+            self._ep_damage[:] = 0.0
             self._pot_scale[:] = self._scale_for_boss_max(boss_hp_max, n)
 
         # Environments that just autoreset on this step start a fresh episode with reward 0.
@@ -141,33 +159,45 @@ class BaseCombatTask(Task):
         if reset.any():
             self._init_hp[reset] = np.maximum(enemy_hp[reset], 1.0)
             self._prev_phi[reset] = 0.0
+            self._ep_damage[reset] = 0.0
             b_reset = boss_hp_max[reset] if boss_hp_max is not None else None
             self._pot_scale[reset] = self._scale_for_boss_max(b_reset, int(reset.sum()))
 
         # Active (non-reset) transitions: shifted potential Phi(s) = scale * (1 - enemy_hp / init_hp).
+        active = ~reset
+        dmg_taken = step.events.damage_taken.astype(np.float64)
+        self._ep_damage[active] += dmg_taken[active]
+
         curr_phi = self._pot_scale * (1.0 - enemy_hp / self._init_hp)
         r_shape = rc.gamma * curr_phi - self._prev_phi
 
         wins = step.ended("room_clear") | step.ended("boss_kill")
         deaths = step.ended("death")
         timeouts = step.ended("time_limit")
+        hitless_wins = wins & (self._ep_damage <= 0.0)
 
         hp = step.probe.health.astype(np.float64)
         max_hp = np.maximum(step.probe.max_health.astype(np.float64), 1.0)
         hp_frac = np.clip(hp / max_hp, 0.0, 1.0)
+        denied = (
+            step.events.denied.astype(np.float64)
+            if rc.denied_penalty != 0.0 and "denied" in step.events
+            else 0.0
+        )
 
         r = (
             r_shape
             + rc.kill_bonus * step.events.kills.astype(np.float64)
-            - rc.damage_taken_penalty * step.events.damage_taken.astype(np.float64)
+            - rc.damage_taken_penalty * dmg_taken
+            - rc.denied_penalty * denied
             - rc.time_penalty
             + np.where(wins, rc.clear_bonus + rc.clean_hp_bonus * hp_frac, 0.0)
+            + np.where(hitless_wins, rc.hitless_bonus, 0.0)
             - np.where(deaths, rc.death_penalty, 0.0)
             - np.where(timeouts, rc.timeout_penalty, 0.0)
         )
 
         # Update stored potential for active envs; zero reward for reset envs (and fault steps).
-        active = ~reset
         self._prev_phi[active] = curr_phi[active]
         r[reset] = 0.0
         faults = step.ended("fault") | step.ended("unreviewed")
@@ -559,6 +589,13 @@ class Goal1CerebellumTask(BaseCombatTask):
         wrong_door_penalty: float = 0.5,
         nav_push_penalty: float = 0.1,
         arrival_radius: float = 34.0,
+        low_hp_prob: float = 0.40,
+        active_item_prob: float = 0.0,
+        passive_item_prob: float = 0.0,
+        danger_close_px: float = 0.0,
+        danger_close_penalty: float = 0.0,
+        maze_nav_prob: float = 0.50,
+        boss_waypoint_prob: float = 0.0,
     ):
         super().__init__(reward_cfg)
         w = np.asarray(weights, dtype=np.float64)
@@ -577,6 +614,13 @@ class Goal1CerebellumTask(BaseCombatTask):
         self.wrong_door_penalty = float(wrong_door_penalty)
         self.nav_push_penalty = float(nav_push_penalty)
         self.arrival_radius = float(arrival_radius)
+        self.low_hp_prob = float(low_hp_prob)
+        self.active_item_prob = float(active_item_prob)
+        self.passive_item_prob = float(passive_item_prob)
+        self.danger_close_px = float(danger_close_px)
+        self.danger_close_penalty = float(danger_close_penalty)
+        self.maze_nav_prob = float(maze_nav_prob)
+        self.boss_waypoint_prob = float(boss_waypoint_prob)
 
         self._combat_rehearsal = Goal0cMixTask(
             reward_cfg=self.reward_cfg,
@@ -586,6 +630,7 @@ class Goal1CerebellumTask(BaseCombatTask):
         )
         # Per-env bucket & navigation goal state (lazily sized to num_envs)
         self._env_bucket: dict[int, int] = {}
+        self._env_special_nav: dict[int, bool] = {}
         self._intents: list[Intent] = []
         self._dist_fields: list[np.ndarray | None] = []
         self._nav_init_dist: np.ndarray | None = None
@@ -593,10 +638,41 @@ class Goal1CerebellumTask(BaseCombatTask):
         self._is_nav_only: np.ndarray | None = None
         self._prev_probe_hp: np.ndarray | None = None
         self._nav_in_combat: np.ndarray | None = None
+        self._nav_room_dmg: np.ndarray | None = None
+        self._last_pushes: np.ndarray | None = None
         self._nav_rng = np.random.default_rng(12345)
 
     def _pick_door(self, rng: np.random.Generator) -> str | None:
         return str(DOORS[int(rng.integers(0, 4))]) if self.randomize_door else None
+
+    def _augment_player(
+        self,
+        rng: np.random.Generator,
+        player: Player | None,
+        *,
+        allow_passive: bool = True,
+    ) -> Player | None:
+        """Optionally attach a Floor-1 active item and/or passive item so item embeddings train in-distribution."""
+        extra: list[str] = []
+        if self.active_item_prob > 0.0 and rng.random() < self.active_item_prob:
+            extra.append(str(ACTIVE_ITEMS[int(rng.integers(0, len(ACTIVE_ITEMS)))]))
+        if allow_passive and self.passive_item_prob > 0.0 and rng.random() < self.passive_item_prob:
+            extra.append(str(FLOOR1_PASSIVES[int(rng.integers(0, len(FLOOR1_PASSIVES)))]))
+        if not extra:
+            return player
+        if player is None:
+            return Player(items=tuple(extra))
+        merged = tuple(dict.fromkeys((*player.items, *extra)))
+        return Player(
+            items=merged,
+            health=player.health,
+            max_health=player.max_health,
+            guardrails=player.guardrails,
+            credits=player.credits,
+            pushes=player.pushes,
+            approvals=player.approvals,
+            god=player.god,
+        )
 
     def _ensure_nav_buffers(self, n: int) -> None:
         if len(self._intents) != n:
@@ -607,17 +683,38 @@ class Goal1CerebellumTask(BaseCombatTask):
             self._is_nav_only = np.zeros(n, dtype=bool)
             self._prev_probe_hp = np.zeros(n, dtype=np.float64)
             self._nav_in_combat = np.zeros(n, dtype=bool)
+            self._nav_room_dmg = np.zeros(n, dtype=np.float64)
+            self._last_pushes = np.zeros(n, dtype=np.float64)
 
     def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
         bucket = int(rng.choice(6, p=self.weights))
         self._env_bucket[env_index] = bucket
+        self._env_special_nav[env_index] = False
         door = self._pick_door(rng)
 
         if bucket == 0:
             # Room combat rehearsal + Floor-1 generated/Hallucination rooms (clean low-chip focus)
             sub = float(rng.random())
             if sub < 0.40:
-                return self._combat_rehearsal.scenario(rng, env_index, episode_index)
+                sc = self._combat_rehearsal.scenario(rng, env_index, episode_index)
+                if isinstance(sc, TestRoom) and (self.active_item_prob > 0.0 or self.passive_item_prob > 0.0):
+                    p_base = sc.player if isinstance(sc.player, Player) else None
+                    if p_base is None and self.low_hp_prob > 0.40 and rng.random() < (self.low_hp_prob - 0.15):
+                        p_base = Player(health=int(rng.choice([2, 3, 4])), max_health=6)
+                    aug = self._augment_player(rng, p_base, allow_passive=True)
+                    if aug is not sc.player:
+                        return TestRoom(
+                            seed=sc.seed,
+                            depth=sc.depth,
+                            enemies=sc.enemies,
+                            boss=sc.boss,
+                            layout=sc.layout,
+                            door=sc.door,
+                            player=aug,
+                            end_on=sc.end_on,
+                            max_play_frames=sc.max_play_frames,
+                        )
+                return sc
             layout: Any = (
                 "generated"
                 if rng.random() < 0.45
@@ -631,7 +728,12 @@ class Goal1CerebellumTask(BaseCombatTask):
             melee = [str(rng.choice(["bug", "null_pointer", "memory_leak"], p=[0.45, 0.35, 0.20])) for _ in range(n_real)]
             if rng.random() < 0.35:
                 melee.append("hallucination")
-            player = Player(health=int(rng.choice([2, 3, 4, 6])), max_health=6) if rng.random() < 0.40 else None
+            player: Player | None = (
+                Player(health=int(rng.choice([2, 3, 4, 6], p=[0.30, 0.35, 0.25, 0.10])), max_health=6)
+                if rng.random() < self.low_hp_prob
+                else None
+            )
+            player = self._augment_player(rng, player, allow_passive=True)
             return TestRoom(
                 depth=1,
                 enemies=tuple(melee),
@@ -644,11 +746,13 @@ class Goal1CerebellumTask(BaseCombatTask):
         if bucket == 1:
             # Monolith rehearsal
             layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            player = self._augment_player(rng, None, allow_passive=True)
             return TestRoom(
                 depth=1,
                 boss="monolith",
                 layout=layout,
                 door=door,
+                player=player,
                 end_on=("boss_kill",),
                 max_play_frames=self.boss_max_play_frames,
             )
@@ -656,11 +760,13 @@ class Goal1CerebellumTask(BaseCombatTask):
         if bucket == 2:
             # Stakeholder standard (Floor 1, 250 HP)
             layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            player = self._augment_player(rng, None, allow_passive=True)
             return TestRoom(
                 depth=1,
                 boss="stakeholder",
                 layout=layout,
                 door=door,
+                player=player,
                 end_on=("boss_kill",),
                 max_play_frames=self.boss_max_play_frames,
             )
@@ -679,6 +785,7 @@ class Goal1CerebellumTask(BaseCombatTask):
                 )
                 dps_items = dps_pool[int(rng.integers(0, len(dps_pool)))]
             player = Player(items=dps_items, health=8, max_health=8, guardrails=2, pushes=pushes)
+            player = self._augment_player(rng, player, allow_passive=False)
             return TestRoom(
                 depth=1,
                 boss="stakeholder",
@@ -690,23 +797,30 @@ class Goal1CerebellumTask(BaseCombatTask):
             )
 
         if bucket == 4:
-            # Cleared multi-waypoint obstacle/maze/hazard navigation (heavy C-pocket & generated Floor-1 focus)
+            # Cleared multi-waypoint obstacle/maze/hazard navigation (heavy C-pocket, generated Floor-1 & boss-room focus)
             lay_roll = float(rng.random())
-            if lay_roll < 0.50:
+            m_cut = self.maze_nav_prob
+            c_cut = min(0.90, m_cut + 0.08)
+            o_cut = min(0.90, c_cut + 0.14)
+            h_cut = min(0.90, o_cut + 0.12)
+            if lay_roll < m_cut:
                 layout = str(MAZE_NAV_LAYOUTS[int(rng.integers(0, len(MAZE_NAV_LAYOUTS)))])
-            elif lay_roll < 0.60:
+            elif lay_roll < c_cut:
                 layout = CUSTOM_ARENA_ROWS
-            elif lay_roll < 0.80:
+            elif lay_roll < o_cut:
                 layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
-            elif lay_roll < 0.94:
+            elif lay_roll < h_cut:
                 layout = str(HAZARD_LAYOUTS[int(rng.integers(0, len(HAZARD_LAYOUTS)))])
             else:
                 layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                self._env_special_nav[env_index] = True
+            player = self._augment_player(rng, None, allow_passive=True)
             return TestRoom(
                 depth=1,
                 enemies=(),
                 layout=layout,
                 door=door,
+                player=player,
                 end_on=(),
                 max_play_frames=self.nav_max_play_frames,
             )
@@ -723,11 +837,18 @@ class Goal1CerebellumTask(BaseCombatTask):
         en_list = [str(rng.choice(["bug", "null_pointer", "memory_leak"], p=[0.45, 0.35, 0.20])) for _ in range(n_en)]
         if rng.random() < 0.30:
             en_list.append("hallucination")
+        player = (
+            Player(health=int(rng.choice([2, 3, 4], p=[0.30, 0.40, 0.30])), max_health=6)
+            if self.low_hp_prob > 0.40 and rng.random() < (self.low_hp_prob * 0.8)
+            else None
+        )
+        player = self._augment_player(rng, player, allow_passive=True)
         return TestRoom(
             depth=1,
             enemies=tuple(en_list),
             layout=layout,
             door=door,
+            player=player,
             end_on=("room_clear",),
             max_play_frames=self.max_play_frames,
         )
@@ -740,11 +861,26 @@ class Goal1CerebellumTask(BaseCombatTask):
         py: float,
         *,
         allow_doors: bool,
+        prefer_boss_points: bool = False,
     ) -> tuple[Intent, np.ndarray | None, float]:
         """Pick a guaranteed BFS-reachable safe floor tile or open door target in the current room."""
         pc = int(np.clip(px // TILE_PX, 0, GRID_COLS - 1))
         pr = int(np.clip(py // TILE_PX, 0, GRID_ROWS - 1))
         from_player = _shortest_path_field(tiles, pc, pr)
+
+        # Boss-room pedestal (480, 224) / trapdoor (480, 352) target precision on SPECIAL_LAYOUTS
+        if prefer_boss_points and self.boss_waypoint_prob > 0.0 and self._nav_rng.random() < self.boss_waypoint_prob:
+            boss_cands: list[tuple[float, float, int, int]] = []
+            for tx, ty in BOSS_ROOM_POINTS:
+                tc, tr = int(tx // TILE_PX), int(ty // TILE_PX)
+                if int(tiles[tr, tc]) == 0 and np.isfinite(from_player[tr, tc]) and float(np.hypot(tx - px, ty - py)) >= 96.0:
+                    boss_cands.append((tx, ty, tc, tr))
+            if boss_cands:
+                tx, ty, tc, tr = boss_cands[int(self._nav_rng.integers(0, len(boss_cands)))]
+                intent = Intent.goto_point(tx, ty, label="train_boss_point", target_kind="trapdoor" if ty > 300 else "pickup")
+                df = _shortest_path_field(tiles, tc, tr)
+                d0 = max(_nav_distance_px(df, px, py, tx, ty), 64.0)
+                return intent, df, d0
 
         # Target an open door with probability `door_prob` in cleared rooms (teaches actual room exits!)
         if allow_doors and self._nav_rng.random() < self.door_prob:
@@ -792,13 +928,19 @@ class Goal1CerebellumTask(BaseCombatTask):
 
     def _init_env_goal(self, i: int, obs: Mapping[str, np.ndarray]) -> None:
         assert self._nav_init_dist is not None and self._nav_prev_phi is not None and self._is_nav_only is not None
-        assert self._nav_in_combat is not None
+        assert self._nav_in_combat is not None and self._nav_room_dmg is not None
         bucket = self._env_bucket.get(i, 0)
         self._nav_in_combat[i] = False
+        self._nav_room_dmg[i] = 0.0
         if bucket in (4, 5):
             px, py = float(obs["player"][i, 0]), float(obs["player"][i, 1])
             intent, df, d0 = self._sample_waypoint(
-                obs["tiles"][i], obs["doors"][i], px, py, allow_doors=(bucket == 4)
+                obs["tiles"][i],
+                obs["doors"][i],
+                px,
+                py,
+                allow_doors=(bucket == 4),
+                prefer_boss_points=(bucket == 4 and self._env_special_nav.get(i, False)),
             )
             self._intents[i] = intent
             self._dist_fields[i] = df
@@ -855,6 +997,7 @@ class Goal1CerebellumTask(BaseCombatTask):
         self._ensure_buffers(n)
         self._ensure_nav_buffers(n)
         assert self._init_hp is not None and self._prev_phi is not None and self._prev_probe_hp is not None
+        assert self._nav_room_dmg is not None and self._last_pushes is not None
 
         # If a cleared room (prev enemy_hp == 0) transitions into a populated room (enemy_hp > 0) —
         # e.g., crossing an open door in Bucket 4 or revealing a lone Hallucination — re-latch `_init_hp`
@@ -863,6 +1006,16 @@ class Goal1CerebellumTask(BaseCombatTask):
         if entered_combat.any():
             self._init_hp[entered_combat] = np.maximum(enemy_hp[entered_combat], 1.0)
             self._prev_phi[entered_combat] = 0.0
+            self._nav_room_dmg[entered_combat] = 0.0
+
+        if step.reset.any():
+            self._nav_room_dmg[step.reset] = 0.0
+        active = ~step.reset
+        self._nav_room_dmg[active] += step.events.damage_taken.astype(np.float64)[active]
+        if "pushes" in step.events:
+            self._last_pushes[:] = step.events.pushes.astype(np.float64)
+        else:
+            self._last_pushes[:] = 0.0
 
         r = super().reward(step)
         self._prev_probe_hp[:] = enemy_hp
@@ -884,16 +1037,16 @@ class Goal1CerebellumTask(BaseCombatTask):
         trunc: np.ndarray,
         info: Mapping[str, Any],
     ) -> np.ndarray:
-        """Add `GOTO_POINT` shortest-path potential + arrival/door bonuses and update waypoints on transition."""
+        """Add `GOTO_POINT` shortest-path potential + arrival/door bonuses, standoff shaping, and waypoint updates."""
         n = len(base_rew)
         self._ensure_nav_buffers(n)
         assert self._nav_init_dist is not None and self._nav_prev_phi is not None and self._is_nav_only is not None
-        assert self._nav_in_combat is not None
+        assert self._nav_in_combat is not None and self._nav_room_dmg is not None and self._last_pushes is not None
 
         rew = base_rew.astype(np.float32, copy=True)
         was_reset = info["reset"]
         gamma = float(self.reward_cfg.gamma)
-        events = info.get("events")
+        use_standoff = self.danger_close_px > 0.0 and self.danger_close_penalty > 0.0
 
         for i in range(n):
             if was_reset[i]:
@@ -905,12 +1058,17 @@ class Goal1CerebellumTask(BaseCombatTask):
             enemies_now = int(round(float(next_obs["hud"][i, 7])))
 
             # If a Bucket-4 nav episode crossed a door into a combat room and just cleared it,
-            # pay the full room-clear bonus and resume navigation!
+            # pay the full room-clear bonus (+ hitless bonus if untouched) and resume navigation!
             if self._is_nav_only[i] and self._nav_in_combat[i] and enemies_now == 0:
                 self._nav_in_combat[i] = False
                 hp = float(next_obs["player"][i, 9])
                 max_hp = max(float(next_obs["player"][i, 10]), 1.0)
-                rew[i] += float(self.reward_cfg.clear_bonus + self.reward_cfg.clean_hp_bonus * np.clip(hp / max_hp, 0.0, 1.0))
+                hitless = self.reward_cfg.hitless_bonus if self._nav_room_dmg[i] <= 0.0 else 0.0
+                rew[i] += float(
+                    self.reward_cfg.clear_bonus
+                    + self.reward_cfg.clean_hp_bonus * np.clip(hp / max_hp, 0.0, 1.0)
+                    + hitless
+                )
                 px, py = float(next_obs["player"][i, 0]), float(next_obs["player"][i, 1])
                 nxt_it, df, d0 = self._sample_waypoint(
                     next_obs["tiles"][i], next_obs["doors"][i], px, py, allow_doors=True
@@ -923,6 +1081,18 @@ class Goal1CerebellumTask(BaseCombatTask):
 
             intent = self._intents[i]
             if intent.mode != IntentMode.GOTO_POINT:
+                # Gentle standoff shaping in COMBAT: discourage hugging live enemies inside danger_close_px + r
+                if use_standoff and enemies_now > 0 and float(next_obs["player"][i, 6]) < 0.5:
+                    en = next_obs["enemies"][i]
+                    alive = en[:, 0] > 0.5
+                    if alive.any():
+                        px, py = float(next_obs["player"][i, 0]), float(next_obs["player"][i, 1])
+                        dists = np.hypot(en[alive, 1] - px, en[alive, 2] - py)
+                        thresh = self.danger_close_px + np.maximum(en[alive, 6], 0.0)
+                        prox = np.clip(1.0 - dists / np.maximum(thresh, 1.0), 0.0, 1.0)
+                        max_prox = float(prox.max())
+                        if max_prox > 0.0:
+                            rew[i] -= float(self.danger_close_penalty * max_prox)
                 continue
 
             prev_px, prev_py = float(prev_obs["player"][i, 0]), float(prev_obs["player"][i, 1])
@@ -932,7 +1102,7 @@ class Goal1CerebellumTask(BaseCombatTask):
             crossed_room = fresh or jumped
 
             # Small penalty for wasting Force Push in a cleared nav room
-            if enemies_now == 0 and events is not None and float(events[i, 5]) > 0.0:
+            if enemies_now == 0 and self._last_pushes[i] > 0.0:
                 rew[i] -= self.nav_push_penalty
 
             if crossed_room:
@@ -959,6 +1129,7 @@ class Goal1CerebellumTask(BaseCombatTask):
                     self._nav_prev_phi[i] = 0.0
                     if self._is_nav_only[i]:
                         self._nav_in_combat[i] = True
+                        self._nav_room_dmg[i] = 0.0
                 else:
                     nxt_it, df, d0 = self._sample_waypoint(
                         next_obs["tiles"][i], next_obs["doors"][i], px, py, allow_doors=bool(self._is_nav_only[i])
@@ -982,7 +1153,12 @@ class Goal1CerebellumTask(BaseCombatTask):
                 rew[i] += self.waypoint_bonus
                 if self._is_nav_only[i]:
                     nxt_it, df, d0 = self._sample_waypoint(
-                        next_obs["tiles"][i], next_obs["doors"][i], px, py, allow_doors=True
+                        next_obs["tiles"][i],
+                        next_obs["doors"][i],
+                        px,
+                        py,
+                        allow_doors=True,
+                        prefer_boss_points=self._env_special_nav.get(i, False),
                     )
                     self._intents[i] = nxt_it
                     self._dist_fields[i] = df
@@ -1004,6 +1180,13 @@ class Goal1CerebellumTask(BaseCombatTask):
         out["nav_potential"] = self.nav_potential
         out["waypoint_bonus"] = self.waypoint_bonus
         out["door_exit_bonus"] = self.door_exit_bonus
+        out["low_hp_prob"] = self.low_hp_prob
+        out["active_item_prob"] = self.active_item_prob
+        out["passive_item_prob"] = self.passive_item_prob
+        out["danger_close_px"] = self.danger_close_px
+        out["danger_close_penalty"] = self.danger_close_penalty
+        out["maze_nav_prob"] = self.maze_nav_prob
+        out["boss_waypoint_prob"] = self.boss_waypoint_prob
         return out
 
 

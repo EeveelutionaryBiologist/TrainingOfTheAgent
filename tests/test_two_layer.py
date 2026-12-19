@@ -324,3 +324,112 @@ def test_goal1_cerebellum_ppo_smoke(tmp_path):
     run_dir = train_ppo(ppo_cfg=ppo_cfg, model_cfg=mod_y, reward_cfg=RewardConfig(version=3, gamma=0.996, boss_hp_potential=4.0, timeout_penalty=3.0))
     assert (run_dir / "checkpoints" / "latest.pt").is_file()
     assert (run_dir / "metrics.jsonl").is_file()
+
+
+def test_reward_v5_hitless_denied_and_standoff():
+    """Reward v5 awards hitless_bonus only on 0-damage clears, penalizes denied, and shapes COMBAT standoff."""
+    from bota_agent.tasks import BaseCombatTask, Goal1CerebellumTask, RewardConfig
+    from bota_harness.protocol import REASONS
+    from bota_harness.task import Columns, StepData
+
+    rc = RewardConfig(
+        version=5,
+        gamma=0.996,
+        hp_potential=1.0,
+        clear_bonus=3.0,
+        clean_hp_bonus=2.4,
+        hitless_bonus=1.2,
+        damage_taken_penalty=1.1,
+        denied_penalty=0.05,
+        time_penalty=0.0,
+    )
+    task = BaseCombatTask(reward_cfg=rc)
+    ev_names = ("damage_taken", "damage_dealt", "kills", "denied")
+    pr_names = ("enemy_hp", "health", "max_health", "boss_hp_max")
+
+    # 2 envs: env 0 stays hitless, env 1 takes 1 damage + 2 denied events before clearing
+    task.on_reset(np.array([[10.0, 6.0, 6.0, 0.0], [10.0, 6.0, 6.0, 0.0]]), pr_names)
+
+    # Step 1: env 1 takes 1 dmg & 2 denied; neither wins
+    ev1 = Columns(np.array([[0.0, 5.0, 0.0, 0.0], [1.0, 5.0, 0.0, 2.0]]), ev_names)
+    pr1 = Columns(np.array([[5.0, 6.0, 6.0, 0.0], [5.0, 5.0, 6.0, 0.0]]), pr_names)
+    r1 = task.reward(StepData(ev1, pr1, np.zeros(2, bool), np.zeros(2, bool), np.zeros(2, np.uint8), np.zeros(2, bool)))
+    # Env 1 loses 1.1 (dmg) + 0.10 (2 * denied) relative to env 0
+    assert np.isclose(r1[0] - r1[1], 1.20, atol=1e-4)
+
+    # Step 2: both clear the room; env 0 gets hitless_bonus (1.2) + full clean_hp (2.4), env 1 gets 0 hitless + 5/6 clean_hp (2.0)
+    ev2 = Columns(np.array([[0.0, 5.0, 1.0, 0.0], [0.0, 5.0, 1.0, 0.0]]), ev_names)
+    pr2 = Columns(np.array([[0.0, 6.0, 6.0, 0.0], [0.0, 5.0, 6.0, 0.0]]), pr_names)
+    rc_idx = REASONS.index("room_clear")
+    r2 = task.reward(
+        StepData(ev2, pr2, np.ones(2, bool), np.zeros(2, bool), np.array([rc_idx, rc_idx], np.uint8), np.zeros(2, bool))
+    )
+    assert np.isclose(r2[0] - r2[1], 1.2 + (2.4 - 2.0), atol=1e-4)
+
+    # Verify COMBAT standoff penalty in Goal1CerebellumTask (applied in COMBAT, 0 when far or invulnerable or GOTO_POINT)
+    gtask = Goal1CerebellumTask(reward_cfg=rc, danger_close_px=88.0, danger_close_penalty=0.02)
+    gtask._ensure_nav_buffers(3)
+    gtask._intents = [Intent.combat(), Intent.combat(), Intent.goto_point(480.0, 288.0)]
+    obs = {
+        "player": np.zeros((3, 29), dtype=np.float32),
+        "hud": np.zeros((3, 11), dtype=np.float32),
+        "enemies": np.zeros((3, 32, 20), dtype=np.float32),
+        "tiles": np.zeros((3, 9, 15), dtype=np.int32),
+        "doors": np.zeros((3, 4, 5), dtype=np.float32),
+    }
+    obs["player"][:, 0] = 300.0
+    obs["player"][:, 1] = 200.0
+    obs["hud"][:, 7] = 1.0
+    # Env 0: enemy at dist=52 px, r=16 -> thresh=104, prox=0.5 -> penalty=0.01
+    obs["enemies"][0, 0, 0] = 1.0
+    obs["enemies"][0, 0, 1] = 352.0
+    obs["enemies"][0, 0, 2] = 200.0
+    obs["enemies"][0, 0, 6] = 16.0
+    # Env 1: enemy far away (200 px) -> penalty=0
+    obs["enemies"][1, 0, 0] = 1.0
+    obs["enemies"][1, 0, 1] = 500.0
+    obs["enemies"][1, 0, 2] = 200.0
+    obs["enemies"][1, 0, 6] = 16.0
+    # Env 2: GOTO_POINT (not COMBAT), same close enemy -> no standoff penalty (only nav shaping)
+    obs["enemies"][2, 0] = obs["enemies"][0, 0]
+    out = gtask.step_goal_reward(
+        obs, obs, np.zeros(3, np.float32), np.zeros(3, bool), np.zeros(3, bool), {"reset": np.zeros(3, bool)}
+    )
+    assert np.isclose(out[0], -0.01, atol=1e-5)
+    assert np.isclose(out[1], 0.0, atol=1e-5)
+
+
+def test_cerebellum_v4_config_and_active_items():
+    """Verify goal1_cerebellum_v4.yaml loads cleanly and equips active items in live BotaEnv."""
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.tasks import ACTIVE_ITEMS, Goal1CerebellumTask, make_task
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal1_cerebellum_v4.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and rew_y.version == 5 and rew_y.hitless_bonus == 1.2 and rew_y.denied_penalty == 0.015
+    assert ppo_y.task_kwargs["active_item_prob"] == 0.30 and ppo_y.task_kwargs["danger_close_px"] == 88.0
+
+    task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
+    assert isinstance(task, Goal1CerebellumTask)
+
+    # Confirm all 5 active items appear in sampled scenarios and step cleanly in live BotaEnv
+    rng = np.random.default_rng(0)
+    seen_actives: set[str] = set()
+    for ep in range(80):
+        sc = task.scenario(rng, ep % 4, ep)
+        if isinstance(sc, TestRoom) and isinstance(sc.player, Player):
+            for it in sc.player.items:
+                if it in ACTIVE_ITEMS:
+                    seen_actives.add(it)
+    assert seen_actives == set(ACTIVE_ITEMS), f"expected all 5 active items, got {seen_actives}"
+
+    # Verify live BotaEnv starts and observes active_item > 0 when equipped
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=("bug",), player=Player(items=("stop_generating", "cold_brew")))), frame_skip=4)
+    try:
+        obs, _ = env.reset(seed=0)
+        assert float(obs["player"][23]) > 0.5, "expected active_item index > 0 in obs_v5 player[23]"
+        obs2, _, _, _, _ = env.step(np.array([0, 0, 0, 1], dtype=np.int64))
+        assert obs2["player"].shape == (29,)
+    finally:
+        env.close()

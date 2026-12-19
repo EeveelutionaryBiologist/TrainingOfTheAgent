@@ -1,0 +1,81 @@
+# Goal 1 Stage 4 — Safe Kiting + Active-Item In-Distribution + Post-Boss Polish (`Cerebellum v4`).
+# Warm-starts from `checkpoints/goal1_v2_obs_v5.pt` (18.6% 500-seed full_run_floor1, 98% monolith, 100% stakeholder).
+# Targets the exact failure modes diagnosed in the Cortex v2.1 live Floor-1 showdown:
+#   1. Overly risky combat ("flying too close to the sun"): 50-57% Floor-1 death rate from cumulative chip damage.
+#      -> Reward v5: `damage_taken_penalty=1.1`, `hitless_bonus=1.2`, `clean_hp_bonus=2.4` (1 hit costs -2.7 vs -0.9),
+#      -> Gentle `COMBAT` standoff shaping (`danger_close_px=88.0`, `danger_close_penalty=0.015`, radial to `88 + r`),
+#      -> Higher low-HP mortality starts (`low_hp_prob=0.55`) and increased room-combat share (`0.34`).
+#   2. `active_emb(1..5)` OOD stall trap & denied-action spam (`36.6 denied/ep` with BFS, post-boss stalls):
+#      -> `active_item_prob=0.30` across all buckets + `passive_item_prob=0.20` + `denied_penalty=0.015`.
+#   3. Rock-bunker & post-boss trapdoor/pedestal conversion:
+#      -> `maze_nav_prob=0.60` + `boss_waypoint_prob=0.45` on `SPECIAL_LAYOUTS` targeting `(480,224)` & `(480,352)`.
+#
+# Run from TrainingOfTheAgent/:
+#   uv run bota-agent train --config configs/goal1_cerebellum_v4.yaml
+
+name: goal1_cerebellum_v4
+task: goal1_cerebellum
+init: checkpoints/goal1_v2_obs_v5.pt
+seed: 4
+
+task_kwargs:
+  # [room+hallucination+lowHP, monolith, stakeholder, stakeholder_scaffold, cleared_nav(maze+doors+boss_pts), contested_nav]
+  weights: [0.34, 0.14, 0.12, 0.02, 0.26, 0.12]
+  boss_scaffold_dps: true
+  randomize_door: true
+  nav_potential: 2.5
+  waypoint_bonus: 2.0
+  door_exit_bonus: 3.5
+  door_prob: 0.65
+  low_hp_prob: 0.55
+  active_item_prob: 0.30
+  passive_item_prob: 0.20
+  danger_close_px: 88.0
+  danger_close_penalty: 0.015
+  maze_nav_prob: 0.60
+  boss_waypoint_prob: 0.45
+
+model:
+  core: gru
+  goal_dim: 9
+  use_goal_grid: true
+
+reward:
+  version: 5
+  gamma: 0.996
+  hp_potential: 1.0
+  boss_hp_potential: 4.0
+  clear_bonus: 3.0
+  clean_hp_bonus: 2.4
+  hitless_bonus: 1.2
+  damage_taken_penalty: 1.1
+  denied_penalty: 0.015
+  death_penalty: 4.0
+  timeout_penalty: 3.0
+
+ppo:
+  envs: 112
+  workers: 14
+  frame_skip: 4
+  total_decisions: 3500000
+  rollout_steps: 128
+  seq_len: 32
+  epochs: 4
+  minibatches: 8
+  gamma: 0.996
+  gae_lambda: 0.95
+  lr: 1.2e-4
+  lr_end: 2.0e-5
+  ent_coef: 0.008
+  ent_coef_end: 0.002
+  save_every: 49
+  eval_every: 49
+  eval_episodes: 60
+  eval_final_episodes: 200
+  eval_record: 10
+  eval_suites:
+    - full_run_floor1
+    - boss_stakeholder
+    - boss_monolith
+    - mixed_room
+    - ranged_enemies
