@@ -609,3 +609,36 @@ def test_ollama_client_graceful_think_fallback():
         server.server_close()
 
 
+def test_evaluate_writes_cortex_decisions_jsonl(tmp_path):
+    """TwoLayerPolicy + evaluate() + write_run() persists per-decision Cortex logs to `cortex_decisions.jsonl`."""
+    from bota_agent import evaluate, load_suite, write_run
+
+    torch.manual_seed(0)
+    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5"), goal_dim=INTENT_DIM, use_goal_grid=True))
+    tx = _FakeTransport(['{"reason":"fight bug","action":"combat","notes":"stay at range"}'] * 16)
+    policy = TwoLayerPolicy(
+        net,
+        lambda: OllamaCortex(OllamaConfig(model="stub-model"), client=tx),
+        device="cpu",
+        deterministic=True,
+    )
+    suite = load_suite("single_bug", episodes=1)
+    run = evaluate(policy, suite, num_envs=1, workers=1)
+    assert run.decision_log and len(run.decision_log) >= 1
+    first = run.decision_log[0]
+    assert first["seed"] == suite.seeds[0]
+    assert first["trigger"] == "episode_start"
+    assert first["intent"]["mode"] == "COMBAT"
+    assert first["notes"] == "stay at range"
+    assert first["llm"]["model"] == "stub-model" and first["llm"]["fallback"] is False
+
+    out_dir = write_run(run, tmp_path / "eval_out")
+    dec_path = out_dir / "cortex_decisions.jsonl"
+    assert dec_path.is_file()
+    rows = [json.loads(line) for line in dec_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == len(run.decision_log)
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["cortex_decisions"] == str(dec_path)
+    assert summary["metrics"]["cortex_calls"] == len(rows)
+
+

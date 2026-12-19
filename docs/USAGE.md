@@ -494,7 +494,9 @@ Extra `bota-agent eval` flags for `ollama:` policies: `--cortex-registry FILE`, 
 `--cortex-think {auto,on,off}`, `--cortex-history N`, `--cortex-no-notes`,
 `--cortex-room-map {always,on_stall,never}`, `--cortex-base-url URL`, and `--cerebellum-device {cpu,cuda}`.
 `TwoLayerPolicy` automatically records Layer-2 & LLM telemetry (`cortex_calls`, `trigger_counts`, retries,
-schema/HTTP errors, fallbacks, tokens, `p50`/`p95` latency) into `summary.json` under `metrics`.
+schema/HTTP errors, fallbacks, tokens, `p50`/`p95` latency) into `summary.json` under `metrics`, and writes
+every individual `Cortex` decision (seed, room, trigger, intent, reason, strategy notes, latency/fallback)
+to `cortex_decisions.jsonl` alongside `episodes.jsonl`.
 
 ## Training (`bota-agent train`)
 

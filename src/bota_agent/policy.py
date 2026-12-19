@@ -61,6 +61,10 @@ class Policy:
         """Optional runtime telemetry collected during evaluation (e.g. Cortex call/latency stats)."""
         return None
 
+    def decision_log(self, state: Any) -> list[dict[str, Any]] | None:
+        """Optional per-decision Cortex log collected during evaluation (written to `cortex_decisions.jsonl`)."""
+        return None
+
 
 class NullPolicy(Policy):
     """Does nothing: no movement, no shots, no Force Push, no active item."""

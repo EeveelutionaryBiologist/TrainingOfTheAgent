@@ -164,6 +164,7 @@ class EvalRun:
     seconds: float
     recordings: list[str]
     metrics: dict[str, Any] | None = None
+    decision_log: list[dict[str, Any]] | None = None
 
 
 def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int | None = None, record: int = 0,
@@ -209,16 +210,17 @@ def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int |
                 state = policy.reset(state, reset, [sc["seed"] if sc else None for sc in env.scenarios])
         run = env.describe()
         policy_metrics = policy.metrics(state)
+        policy_decisions = policy.decision_log(state)
     finally:
         env.close()
     results = [found[s] for s in suite.seeds]
     return EvalRun(policy=policy.describe(), suite=suite.describe(), summary=summarize(results, suite),
                    results=results, run=run, seconds=time.perf_counter() - t0, recordings=sorted(saved),
-                   metrics=policy_metrics)
+                   metrics=policy_metrics, decision_log=policy_decisions)
 
 
 def write_run(run: EvalRun, out_dir: str | os.PathLike) -> Path:
-    """summary.json (policy, suite, run description, summary) and episodes.jsonl (one line per seed)."""
+    """summary.json, episodes.jsonl, and (for two-layer policies) cortex_decisions.jsonl."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     summary: dict[str, Any] = {
@@ -231,6 +233,12 @@ def write_run(run: EvalRun, out_dir: str | os.PathLike) -> Path:
     }
     if run.metrics:
         summary["metrics"] = run.metrics
+    if run.decision_log:
+        decisions_path = out / "cortex_decisions.jsonl"
+        with open(decisions_path, "w", encoding="utf-8") as f:
+            for row in run.decision_log:
+                f.write(json.dumps(row, default=str) + "\n")
+        summary["cortex_decisions"] = str(decisions_path)
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str) + "\n", encoding="utf-8")
     with open(out / "episodes.jsonl", "w", encoding="utf-8") as f:
         for r in run.results:

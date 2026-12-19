@@ -722,10 +722,12 @@ class OllamaCortex:
         self.client: ChatTransport = client or OllamaClient(self.config.resolved_base_url())
         self.stats = OllamaCortexStats()
         self.trace: list[dict[str, Any]] = []
+        self.last_call_meta: dict[str, Any] = {}
         self._chat_history: deque[tuple[str, str]] = deque(maxlen=max(0, int(self.config.history_turns)))
 
     def reset(self) -> None:
         self._chat_history.clear()
+        self.last_call_meta = {}
 
     def plan(self, snapshot: HippocampusSnapshot, trigger: WakeTrigger) -> CortexDecision:
         system_prompt = self.config.system_prompt or DEFAULT_SYSTEM_PROMPT
@@ -800,6 +802,18 @@ class OllamaCortex:
                 decision = parse_cortex_response(res.content, snapshot)
                 if not self.config.include_notes:
                     decision = CortexDecision(decision.intent, notes=None)
+                self.last_call_meta = {
+                    "model": self.config.model,
+                    "attempt": attempt,
+                    "latency_ms": round(res.latency_ms, 1),
+                    "prompt_tokens": res.prompt_tokens,
+                    "completion_tokens": res.completion_tokens,
+                    "think": bool(call_think),
+                    "fallback": False,
+                    "error": None,
+                }
+                if res.thinking:
+                    self.last_call_meta["thinking"] = res.thinking[:400]
                 if self.config.history_turns > 0:
                     # Store compact summary + accepted assistant JSON to keep rolling multi-turn context bounded.
                     compact_u = (
@@ -848,6 +862,13 @@ class OllamaCortex:
 
         self.stats.fallbacks += 1
         decision = _minimal_safe_fallback(snapshot, last_err or "unknown error")
+        self.last_call_meta = {
+            "model": self.config.model,
+            "attempt": attempts,
+            "latency_ms": round(last_lat_ms, 1),
+            "fallback": True,
+            "error": last_err or "unknown error",
+        }
         if self.config.record_trace:
             self.trace.append({
                 "step": snapshot.decision_idx,

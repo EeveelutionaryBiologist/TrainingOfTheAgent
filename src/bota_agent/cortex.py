@@ -310,6 +310,8 @@ class _TwoLayerState:
     intents: list[Intent]
     hidden: torch.Tensor | None
     rngs: list[np.random.Generator | None] = field(default_factory=list)
+    episode_keys: list[Any] = field(default_factory=list)
+    decision_log: list[dict[str, Any]] = field(default_factory=list)
     cortex_calls: int = 0
     trigger_counts: dict[str, int] = field(default_factory=dict)
 
@@ -366,6 +368,7 @@ class TwoLayerPolicy(Policy):
             intents=[Intent.combat() for _ in range(n_envs)],
             hidden=self.cerebellum.initial_hidden(n_envs, device=self.device),
             rngs=[None] * n_envs,
+            episode_keys=[None] * n_envs,
         )
 
     def reset(self, state: _TwoLayerState, mask: np.ndarray, episode_keys: Sequence[Any]) -> _TwoLayerState:
@@ -380,6 +383,7 @@ class TwoLayerPolicy(Policy):
             state.cortices[i].reset()
             state.intents[i] = Intent.combat()
             state.rngs[i] = episode_rng(self.seed, episode_keys[i])
+            state.episode_keys[i] = episode_keys[i]
         return state
 
     @torch.no_grad()
@@ -396,6 +400,26 @@ class TwoLayerPolicy(Policy):
                 state.intents[i] = decision.intent
                 state.cortex_calls += 1
                 state.trigger_counts[trigger.value] = state.trigger_counts.get(trigger.value, 0) + 1
+                log_entry: dict[str, Any] = {
+                    "seed": state.episode_keys[i],
+                    "env_index": int(i),
+                    "decision_idx": int(snap.decision_idx),
+                    "clock_s": round(float(snap.clock_s), 2),
+                    "room": [int(snap.current_room[0]), int(snap.current_room[1])],
+                    "trigger": trigger.value,
+                    "enemies_total": int(snap.current_enemies_total),
+                    "hp": snap.player.get("health"),
+                    "max_hp": snap.player.get("max_health"),
+                    "credits": snap.player.get("credits"),
+                    "approvals": snap.player.get("approvals"),
+                    "intent": decision.intent.to_dict(),
+                }
+                if decision.notes:
+                    log_entry["notes"] = decision.notes
+                call_meta = getattr(state.cortices[i], "last_call_meta", None)
+                if isinstance(call_meta, Mapping) and call_meta:
+                    log_entry["llm"] = dict(call_meta)
+                state.decision_log.append(log_entry)
 
         # 2. Layer 1 (`Cerebellum`) vectorized 15 Hz motor forward pass
         t_obs = obs_to_torch(obs, self.device, include_items=self.cerebellum.cfg.use_items)
@@ -478,3 +502,7 @@ class TwoLayerPolicy(Policy):
             if last_errs:
                 out["llm"]["last_http_error"] = last_errs[-1]
         return out
+
+    def decision_log(self, state: _TwoLayerState) -> list[dict[str, Any]]:
+        """Return all per-decision `Cortex` records logged during this evaluation run."""
+        return list(state.decision_log)
