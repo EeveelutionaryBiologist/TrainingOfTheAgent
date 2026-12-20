@@ -1234,6 +1234,71 @@ Zero-shot carryover spot-check (`n = 60`, `runs/eval/goal1_v3_carryover/`):
    - Notably, `BFS` and `gemma4:26b` are strongly complementary on the 30 seeds (`9` both, `7` Gemma-only, `7` BFS-only = **23/30 = 76.7% union**), and `gemma4:26b` clears **18.7 s faster** (`93.0 s` vs `111.7 s`) with **lower damage (`3.23` vs `3.40`)** and **fewer timeouts (`33.3%` vs `40.0%`)**.
    - **Next natural lever:** Either a dedicated generated-room rock-escape / waypoint-following pass (or giving `Hippocampus`/`Cortex` a fair shortest-path intermediate waypoint helper when `STALLED` twice on the same door) should push Floor-1 clears straight past **70–80%+**!
 
+---
+
+## Entry 19 — 2026-12-20: Goal 1 Decisively Crushed (`goal1_cerebellum_v5` / `goal1_v4_obs_v5.pt`) — **80.6%** 500-Seed Floor-1 & **86.7%** `gemma4:26b` (100% Learned Motor Control!)
+
+### 1. Root-Cause Diagnosis of the Entry-18 `34.6%` Timeouts
+
+Controlled 500-seed inference-only ablations on `goal1_v3_obs_v5.pt` (`runs/eval/ablation_clock_gru/`, report `Static pathing timeouts diagnosis and recommendation.pdf`) plus `cortex_decisions.jsonl` forensics uncovered **three distinct structural causes** behind the remaining timeouts — **none** of which was neural capacity:
+
+1. **Bucket-fingerprinting `hud.clock` shortcut (`~75%` of all timeouts):**
+   - In training, Bucket 4 (cleared nav) ran `0–20 s`, combat `0–60 s`, and bosses `0–120 s`. Past `120 s` on a real Floor-1 run, raw `hud.clock / 300.0` went OOD (`0.4 → 2.0`), causing `Cerebellum` to kite in empty rooms (first-try cleared-room exits fell from `95% → 31.8%` past `120 s`, and `33` runs timed out walking to the trapdoor after killing the boss!).
+   - Replacing `hud.clock` with **room-relative clock** (seconds since entering the current room, fair under §3.3) alone jumped `goal1_v3_obs_v5.pt` from `48.8% → 67.6%` (`71.6%` with room-entry GRU reset) with zero retraining, holding first-try exits flat at `92–98%` past `240 s+`.
+2. **Warp-Pipe coordinate desync in `Hippocampus._detect_room_step` (`24/54` residual timeouts):**
+   - Tracing the 24 `A → B → A` doorway loops in `abl_clock_reset` (`EVAL-F1-0009`, `0034`, `0193`, etc.) revealed that stepping onto a **Warp Pipe** (`x: 832 → 480, y: 475 → 416, fresh=1`) tripped the naive `dx < -350` check as a right-door step `(+1, 0)`, permanently shifting `Hippocampus.current_room` and overlaying a phantom second floor graph with duplicate boss rooms!
+3. **Sparse one-hot `goal_grid` vs. shortest-path reward mismatch + Bucket-4 full-HP shortcut (`~30/54` residual single-room wedges):**
+   - `tasks.py` rewarded `_shortest_path_field` progress, while `ControlNet` only saw straight-line `(dx, dy)` and a one-hot target tile — forcing a 3-layer CNN (`7×7` receptive field) to guess multi-turn routes around rocks/pits, while Bucket 4 always started at full `6/6` HP.
+
+### 2. `Cerebellum v5` & `Hippocampus` Upgrades (`branch: cerebellum-v5-geodesic`, `configs/goal1_cerebellum_v5.yaml`)
+
+- **Fair Warp-Pipe relocalization + oscillation guard (`hippocampus.py`, `cortex.py`):**
+  - Tightened `_detect_room_step` to strict wall-to-wall door geometry; non-wall jumps (`fresh=1` Warp Pipes) relocalize `current_room` against known rooms using only the fair `7×5` minimap + live visible doors (`_relocalize_from_minimap`). Also ignored off-screen `M_SCAN_EDGE` arrows when stamping `rm.scan`, and added a 3-round-trip `A↔B` oscillation guard firing `WakeTrigger.STALLED`.
+- **Self-describing `ModelConfig` flags (`model.py`, `cortex.py`, `ppo.py`, `intent.py`):**
+  - `room_clock: true` + `reset_hidden_on_room: true` (aligned bit-for-bit between `train_ppo` BPTT `resets_buf` and `TwoLayerPolicy.act()`, with backwards-compatible `False` defaults for all prior checkpoints).
+  - `goal_grid_mode: "geodesic"` — replaces the sparse one-hot `goal_grid` channel with the fair shortest-path potential field **`exp(-d / 8.0)`** computed strictly from `obs_v5.tiles` + `player.floating` + HP-aware spike cost (`0` new parameters: still **`805,403` params**; works seamlessly in both cleared AND contested rooms with zero controller handoff!).
+- **Anti-shortcut Bucket-4 randomization (`tasks.py`):** `nav_randomize_state: true` randomizes `health` (`1..max_hp`), `guardrails`, `credits`, `pushes`, and `approvals` in Bucket 4.
+- **Verification:** Added geodesic routing, Warp-Pipe relocalization, doorway-oscillation, and late-clock (`5 s` vs `450 s`) low-HP invariance regression tests (`97/97` Python & `61/61` JS tests passing).
+- **Training:** Warm-started from `checkpoints/goal1_v3_obs_v5.pt`, `3.50M` decisions (`245` updates, `112` envs / `14` workers on RTX 4090, `~6.0k dec/s`, **23m 24s** wall, 0 faults). Exported weights-only milestone **`checkpoints/goal1_v4_obs_v5.pt`** (`3.26 MB`).
+
+### 3. Training Curve & Built-In Combat / Boss Evals (`goal1_cerebellum_v5`, `u0245` = 200 eps)
+
+| Update (Dec) | `full_run_floor1` Win % | `boss_stakeholder` (Hitless %) | `boss_monolith` (Hitless %) | `mixed_room` (Hitless %) | `ranged_enemies` (Hitless %) |
+|---|---:|---:|---:|---:|---:|
+| `u0049` (0.70M, n=60) | 3.3% *(adapting)* | 100.0% (68.3%) | 98.3% (43.3%) | 100.0% (35.0%) | 100.0% (60.0%) |
+| `u0098` (1.40M, n=60) | 48.3% | 100.0% (73.3%) | 96.7% (18.3%) | 98.3% (38.3%) | 100.0% (36.7%) |
+| `u0147` (2.10M, n=60) | 76.7% | 100.0% (33.3%) | 93.3% (6.7%) | 100.0% (46.7%) | 100.0% (56.7%) |
+| `u0196` (2.80M, n=60) | **88.3%** | 100.0% (60.0%) | 93.3% (21.7%) | 98.3% (38.3%) | 100.0% (56.7%) |
+| **`u0245` (3.50M, n=200)** | **85.0%** | **100.0% (77.0%, `0.28 dmg`)** | **98.5% (26.5%, `1.63 dmg`)** | **100.0% (36.5%, `0.93 dmg`)** | **100.0% (54.5%, `0.65 dmg`)** |
+
+Zero-shot `floor2_unseen` carryover (`n = 60`, `runs/eval/goal1_v4_carryover/`): **93.3%** win (`56/60`), **0.0%** death (`0/60`), `0.95 dmg/ep`, `10.5 s` median.
+
+### 4. Official 500-Seed Floor-1 Benchmark & 30-Seed Live LLM Showdown (`goal1_v4_obs_v5.pt`)
+
+| Eval (`full_run_floor1`, unmodified Floor 1) | `floor_exit` Win % (95% CI) | Boss Kill % | Conv % | Death % | Timeout % | Hitless Floor | Med Clear | Dmg/ep | Denied/ep |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 500 seeds — `BFS` + `v2` (Entry 15) | 18.6% [15.4–22.2] | 26.2% | 71.0% | 46.8% | 34.6% | — | — | — | — |
+| 500 seeds — `BFS` + `v3` (Entry 18) | 48.8% [44.4–53.2] | 58.4% | 83.6% | 16.6% | 34.6% | — | 116.9 s | 4.13 | 17.38 |
+| 500 seeds — `BFS` + `v3` (clock+GRU ablation) | 71.6% [67.5–75.4] | 73.8% | 97.0% | 17.6% | 10.8% | — | — | — | — |
+| **500 seeds — `BFS` + `v4` (`Cerebellum v5`)** | **80.6%** [76.9–83.8] | **82.4%** | **97.8%** | **11.0%** | **8.4%** | **4.6% (23)** | 134.5 s | **3.36** | **4.11** |
+| 30 seeds (`EVAL-F1-0000..29`) — `BFS` + `v4` | **86.7%** (26/30) | **90.0%** | 96.3% | 10.0% (3) | **3.3%** (1) | 3.3% (1) | 131.6 s | 4.00 | 1.80 |
+| 30 seeds — `gemma4:26b` + `v2` (Entry 17) | 26.7% (8/30) | 30.0% | 88.9% | 56.7% | 16.7% | — | 89.4 s | — | 3.50 |
+| 30 seeds — `gemma4:26b` + `v3` (Entry 18) | 53.3% (16/30) | 56.7% | 94.1% | 13.3% | 33.3% | — | 93.0 s | 3.23 | 1.70 |
+| **30 seeds — `gemma4:26b` + `v4` (`Cerebellum v5`)** | **86.7%** (26/30) | **90.0%** | **96.3%** | **6.7%** (2) | **6.7%** (2) | **13.3% (4)** | **108.2 s** | **3.13** | 10.53 |
+
+*`gemma4:26b` + `v4` LLM telemetry (`runs/eval/cerebellum_v5_showdown/gemma4_v4/`): `935` decisions logged to `cortex_decisions.jsonl` (`951` LLM calls = `31.7/run`, `16` retries, `0` HTTP errors, `1` fallback = `0.1%`, `p50 = 412 ms`, `p95 = 519 ms`, only `180` stalls across 30 runs = `6.0/run`, `557.5 s` total wall = `18.6 s/run`).*
+
+### 5. Key Takeaways
+
+1. **Goal 1 decisively achieved — with 100% learned motor control (zero algorithmic A* steering needed!):**
+   - **500-seed Floor-1 clears leaped `18.6% → 48.8% → 80.6%` (`403/500`)** with **`97.8%`** boss-kill → `floor_exit` conversion (`403/412`, only `1` post-boss timeout out of `500`!), **`11.0%`** deaths, **`8.4%`** timeouts (doorway loops crashed **`24 → 3`**), and **23 full Floor-1 runs cleared completely hitless**!
+   - **Zero combat/boss regression** from the room-relative clock: `boss_stakeholder` stayed **`100.0%`** (**77.0% hitless**), `boss_monolith` stayed **`98.5%`**, and `mixed_room`/`ranged_enemies` both hit **`100.0%`** with even higher hitless rates (`36.5%` / `54.5%`).
+2. **`gemma4:26b` (`Cortex v2.1`) shines on top of `Cerebellum v5`:**
+   - Hit **`86.7%` (`26/30`) Floor-1 clears** (`90.0%` boss kills, **`13.3%` hitless full floors**, **`6.7%` deaths**), clearing **23.4 s faster** (`108.2 s` vs `131.6 s`) and taking **nearly a full heart less damage** (`3.13` vs `4.00`) than `AlgorithmicCortex` at `18.6 s` wall time per run (`0` HTTP errors, `412 ms` p50).
+   - **Per-seed union of `BFS v4` and `gemma4:26b v4` is `30/30 (100.0%)`!**
+3. **Step 5 (fallback A* reflex) is NOT needed right now:** With timeouts down to `3.3–8.4%` (`1–2` seeds out of `30`), the pure-RL geodesic `Cerebellum` + fair `Hippocampus`/`Cortex` architecture is clean, fast, and ready to scale straight to **Floor 2+ (`obs_v6`)**, **tactical combat stances**, or **async `Cortex`**!
+
+
 
 
 
