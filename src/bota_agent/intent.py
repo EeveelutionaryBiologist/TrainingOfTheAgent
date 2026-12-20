@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+import heapq
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -177,11 +178,83 @@ def encode_intent_batch_np(intents: Sequence[Intent], player_xy: np.ndarray) -> 
     return out
 
 
+def shortest_path_field(
+    tiles: np.ndarray,
+    target_col: int,
+    target_row: int,
+    *,
+    floating: bool = False,
+    spike_cost: float = 4.0,
+) -> np.ndarray:
+    """Fair Dijkstra shortest-path distance (in tiles) from every tile to `(target_col, target_row)`.
+
+    Uses ONLY the visible `9x15` `obs_v5` tile classes (`0:floor`, `5:spikes`, `6:door`; `4:pit` passable
+    when `floating=True`). All other tiles (`wall/rock/block/prop/cactus`) are impassable (`inf`), except
+    the target tile itself is always seeded at `0.0` (so open doors on outer wall borders work seamlessly).
+    """
+    dist = np.full((GRID_ROWS, GRID_COLS), np.inf, dtype=np.float64)
+    tc = int(np.clip(target_col, 0, GRID_COLS - 1))
+    tr = int(np.clip(target_row, 0, GRID_ROWS - 1))
+    dist[tr, tc] = 0.0
+    pq: list[tuple[float, int, int]] = [(0.0, tc, tr)]
+    sp_cost = max(1.0, float(spike_cost))
+    while pq:
+        d, c, r = heapq.heappop(pq)
+        if d > dist[r, c]:
+            continue
+        for dc, dr in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+            nc, nr = c + dc, r + dr
+            if not (0 <= nc < GRID_COLS and 0 <= nr < GRID_ROWS):
+                continue
+            t = int(tiles[nr, nc])
+            if t == 0 or t == 6:
+                step_cost = 1.0
+            elif t == 4 and floating:
+                step_cost = 1.0
+            elif t == 5:
+                step_cost = 1.0 if floating else sp_cost
+            else:
+                continue
+            nd = d + step_cost
+            if nd < dist[nr, nc]:
+                dist[nr, nc] = nd
+                heapq.heappush(pq, (nd, nc, nr))
+    return dist
+
+
 def encode_intent_grid_np(intent: Intent) -> np.ndarray:
-    """Encode a `GOTO_POINT` target as a `(9, 15)` float32 tile-grid channel (all zeros in `COMBAT`)."""
+    """Encode a `GOTO_POINT` target as a one-hot `(9, 15)` float32 tile-grid channel (all zeros in `COMBAT`)."""
     grid = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32)
     if intent.mode == IntentMode.GOTO_POINT:
         col = int(np.clip(intent.target_x // TILE_PX, 0, GRID_COLS - 1))
         row = int(np.clip(intent.target_y // TILE_PX, 0, GRID_ROWS - 1))
         grid[row, col] = 1.0
+    return grid
+
+
+def encode_geodesic_grid_np(
+    intent: Intent,
+    tiles: np.ndarray,
+    *,
+    floating: bool = False,
+    spike_cost: float = 4.0,
+    decay: float = 8.0,
+    dist_field: np.ndarray | None = None,
+) -> np.ndarray:
+    """Encode a `GOTO_POINT` target as a smooth fair geodesic potential field `exp(-d / decay)` in `(9, 15)`.
+
+    Target tile = `1.0`, reachable tiles decay monotonically with shortest-path distance around rocks/pits/spikes,
+    impassable/unreachable tiles = `0.0`, and `COMBAT` mode = all zeros. A `3x3` conv at `(px, py)` directly
+    reads the local steepest-ascent direction along the shortest path around arbitrary room obstacles.
+    """
+    if intent.mode != IntentMode.GOTO_POINT:
+        return np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32)
+    if dist_field is None:
+        col = int(np.clip(intent.target_x // TILE_PX, 0, GRID_COLS - 1))
+        row = int(np.clip(intent.target_y // TILE_PX, 0, GRID_ROWS - 1))
+        dist_field = shortest_path_field(tiles, col, row, floating=floating, spike_cost=spike_cost)
+    finite = np.isfinite(dist_field)
+    grid = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32)
+    if finite.any():
+        grid[finite] = np.exp(-dist_field[finite] / max(float(decay), 1e-3)).astype(np.float32)
     return grid

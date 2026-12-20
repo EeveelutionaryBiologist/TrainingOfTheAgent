@@ -99,6 +99,9 @@ class ModelConfig:
     fair_action_mask: bool = True     # mask impossible `push`/`active` taps from visible HUD fields
     goal_dim: int = 0                 # Progression-Layer Intent vector dim (0 in Goal 0; 9 = INTENT_DIM in Goal 1)
     use_goal_grid: bool = False       # append 1-channel 9x15 Intent target-tile map to GridEncoder
+    goal_grid_mode: str = "onehot"    # "onehot" (legacy) or "geodesic" (fair exp(-d/8) shortest-path field)
+    room_clock: bool = False          # feed seconds since entering current room instead of raw run hud.clock
+    reset_hidden_on_room: bool = False  # zero GRU hidden state h on room transitions (train & eval aligned)
 
     # Dimensions
     d_self: int = 128

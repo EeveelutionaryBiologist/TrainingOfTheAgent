@@ -472,6 +472,9 @@ class Hippocampus:
         self._last_enemies: np.ndarray | None = None
         self._last_enemy_mask: np.ndarray | None = None
         self._stalled_in_room: list[str] = []
+        self._recent_rooms: deque[tuple[int, int]] = deque(maxlen=8)
+        self._last_entry_door: str | None = None
+        self.last_room_entered: bool = False
 
     def _ensure_room(self, coord: tuple[int, int]) -> RoomMemory:
         rm = self.rooms.get(coord)
@@ -480,36 +483,107 @@ class Hippocampus:
             self.rooms[coord] = rm
         return rm
 
-    def _detect_room_step(self, px: float, py: float, fresh: bool) -> tuple[int, int] | None:
+    def _detect_room_step(self, px: float, py: float, fresh: bool) -> tuple[tuple[int, int] | None, bool]:
+        """Classify a room transition into `(door_step, teleported)` strictly from fair player kinematics.
+
+        A wall-to-wall door crossing starts near one wall door and spawns near the opposite wall door.
+        A Warp Pipe teleport spawns near `(480, 416)` with `fresh == True` (not wall-to-wall) and must
+        be relocalized via the fair `7x5` minimap rather than miscounted as an adjacent door step.
+        """
         if self._prev_xy is None:
+            return None, False
+        prev_x, prev_y = self._prev_xy
+        dx = px - prev_x
+        dy = py - prev_y
+        # Strict wall-to-wall door crossing checks (prevents Warp Pipe jumps like x: 832 -> 480 from
+        # being misclassified as a right-door step!).
+        if prev_x < 220.0 and px > 740.0 and abs(py - 288.0) < 120.0:
+            return (-1, 0), False   # walked through left door -> spawned at right door
+        if prev_x > 740.0 and px < 220.0 and abs(py - 288.0) < 120.0:
+            return (1, 0), False    # walked through right door -> spawned at left door
+        if prev_y < 200.0 and py > 376.0 and abs(px - 480.0) < 130.0:
+            return (0, -1), False   # walked through up door -> spawned at down door
+        if prev_y > 376.0 and py < 200.0 and abs(px - 480.0) < 130.0:
+            return (0, 1), False    # walked through down door -> spawned at up door
+        if fresh or abs(dx) > 280.0 or abs(dy) > 220.0:
+            # Non-wall-to-wall jump (e.g. Warp Pipe) -> relocalize via fair 7x5 minimap!
+            return None, True
+        return None, False
+
+    def _relocalize_from_minimap(
+        self,
+        minimap: np.ndarray | None,
+        doors: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[int, int] | None:
+        """Relocalize `current_room` among known rooms after a Warp Pipe teleport using only fair obs."""
+        if not self.rooms:
             return None
-        dx = px - self._prev_xy[0]
-        dy = py - self._prev_xy[1]
-        # Crossing a door teleports across the room (> 350 px horizontally or > 250 px vertically).
-        if dx > 350.0:
-            return (-1, 0)    # walked through left door -> spawned at right door
-        if dx < -350.0:
-            return (1, 0)     # walked through right door -> spawned at left door
-        if dy > 250.0:
-            return (0, -1)    # walked through up door -> spawned at down door
-        if dy < -250.0:
-            return (0, 1)     # walked through down door -> spawned at up door
-        if fresh:
-            # Fallback if fresh fired after a non-standard teleport/pipe near an edge door.
-            d_up = abs(py - 90.0)
-            d_down = abs(py - 486.0)
-            d_left = abs(px - 90.0)
-            d_right = abs(px - 870.0)
-            best = min(d_up, d_down, d_left, d_right)
-            if best < 90.0:
-                if best == d_up:
-                    return (0, 1)
-                if best == d_down:
-                    return (0, -1)
-                if best == d_left:
-                    return (1, 0)
-                return (-1, 0)
-        return None
+        present_doors = {d for d, info in doors.items() if info.get("present")}
+        icons = self.vocab["map_icons"]
+
+        best_coord: tuple[int, int] | None = None
+        best_score = -10**9
+
+        for cand, cand_rm in self.rooms.items():
+            # Hard check: if candidate was already visited and has recorded doors, present doors must match.
+            if cand_rm.doors:
+                cand_doors = {d for d, info in cand_rm.doors.items() if info.get("present")}
+                if cand_doors != present_doors:
+                    continue
+            # Also check recorded links on candidate against present doors.
+            score = 0
+            if cand_rm.state in ("visited", "current"):
+                score += 6
+            for d_name in DOOR_DIRS:
+                if d_name in present_doors:
+                    if cand_rm.links.get(d_name):
+                        score += 2
+                elif cand_rm.doors and not cand_rm.doors.get(d_name, {}).get("present"):
+                    score += 1
+
+            # Match visible 7x5 minimap cells centered at `cand`
+            if minimap is not None:
+                contradiction = False
+                gx, gy = cand
+                for r in range(MAP_ROWS):
+                    for c in range(MAP_COLS):
+                        cell = minimap[r, c]
+                        state_id = int(cell[M_STATE])
+                        if state_id == 0:
+                            continue
+                        nb_coord = (gx + (c - MAP_CENTER_C), gy + (r - MAP_CENTER_R))
+                        rm = self.rooms.get(nb_coord)
+                        st_name = MAP_STATE_NAMES[state_id] if state_id < len(MAP_STATE_NAMES) else "seen"
+                        if rm is None:
+                            # If minimap says a cell is already visited/current, it should exist in memory
+                            if st_name in ("visited", "current"):
+                                score -= 12
+                            continue
+                        if st_name in ("visited", "current") and rm.state in ("visited", "current"):
+                            score += 4
+                        elif st_name == "seen" and rm.state in ("seen", "visited", "current"):
+                            score += 2
+                        icon_name = _vocab_lookup(icons, int(cell[M_ICON]))
+                        if icon_name and rm.icon:
+                            if icon_name == rm.icon:
+                                score += 6
+                            else:
+                                contradiction = True
+                                break
+                        for d_idx, d_name in enumerate(DOOR_DIRS):
+                            has_link = bool(cell[M_LINK_UP + d_idx])
+                            if has_link and rm.links.get(d_name):
+                                score += 1
+                    if contradiction:
+                        break
+                if contradiction:
+                    continue
+
+            if score > best_score:
+                best_score = score
+                best_coord = cand
+
+        return best_coord
 
     def _parse_pickups(self, pickups_arr: np.ndarray, pickup_mask: np.ndarray) -> list[dict[str, Any]]:
         sprites = self.vocab["sprites"]
@@ -601,7 +675,7 @@ class Hippocampus:
                 if icon_name:
                     rm.icon = icon_name
                 scan_name = _vocab_lookup(scans, scan_id)
-                if scan_name:
+                if scan_name and not bool(cell[M_SCAN_EDGE]):
                     rm.scan = scan_name
                 for d_idx, d_name in enumerate(DOOR_DIRS):
                     if cell[M_LINK_UP + d_idx]:
@@ -712,16 +786,20 @@ class Hippocampus:
             guard = self.player_state.get("guardrails", 0.0)
             eff_hp = self._prev_eff_hp if self._prev_eff_hp is not None else 0.0
 
-        # Detect floor change / episode start / room transition
+        # Detect floor change / episode start / room transition (door crossing OR warp-pipe teleport)
         episode_start = not self.initialized
         floor_changed = self.initialized and depth != self.depth
         room_entered = False
+        oscillating = False
 
         if episode_start:
             self.initialized = True
             self.depth = depth
             self.current_room = (0, 0)
             self.rooms.clear()
+            self._recent_rooms.clear()
+            self._recent_rooms.append(self.current_room)
+            self._last_entry_door = None
             room_entered = True
         elif floor_changed:
             self.depth = depth
@@ -729,15 +807,54 @@ class Hippocampus:
             self.rooms.clear()
             self._damage_in_room = 0.0
             self._stalled_in_room.clear()
+            self._recent_rooms.clear()
+            self._recent_rooms.append(self.current_room)
+            self._last_entry_door = None
             room_entered = True
         else:
             self.decision_idx += 1
-            step = self._detect_room_step(px, py, fresh)
+            step, teleported = self._detect_room_step(px, py, fresh)
+            prev_room = self.current_room
             if step is not None:
-                self.current_room = (self.current_room[0] + step[0], self.current_room[1] + step[1])
+                cand_room = (prev_room[0] + step[0], prev_room[1] + step[1])
+                # Guard against rare coordinate desync: if cand_room was visited and its doors contradict live doors,
+                # relocalize via the fair 7x5 minimap instead of corrupting the floor graph!
+                cand_rm = self.rooms.get(cand_room)
+                if cand_rm is not None and cand_rm.doors:
+                    live_present = {d for d, info in doors.items() if info.get("present")}
+                    mem_present = {d for d, info in cand_rm.doors.items() if info.get("present")}
+                    if live_present != mem_present:
+                        mm = obs["minimap"] if (hud[H_MINIMAP_VIS] > 0.5 and "minimap" in obs) else None
+                        reloc = self._relocalize_from_minimap(mm, doors)
+                        if reloc is not None:
+                            cand_room = reloc
+                self.current_room = cand_room
                 self._damage_in_room = 0.0
                 self._stalled_in_room.clear()
+                for d_name, d_step in DOOR_STEP.items():
+                    if d_step == step:
+                        self._last_entry_door = OPPOSITE_DIR[d_name]
+                        break
                 room_entered = True
+            elif teleported:
+                mm = obs["minimap"] if (hud[H_MINIMAP_VIS] > 0.5 and "minimap" in obs) else None
+                reloc = self._relocalize_from_minimap(mm, doors)
+                if reloc is not None:
+                    self.current_room = reloc
+                self._damage_in_room = 0.0
+                self._stalled_in_room.clear()
+                self._last_entry_door = None
+                room_entered = True
+
+            if room_entered:
+                self._recent_rooms.append(self.current_room)
+                # Detect A -> B -> A -> B -> A -> B doorway oscillation (3 round-trips with zero progress)
+                if len(self._recent_rooms) >= 6:
+                    tail = list(self._recent_rooms)[-6:]
+                    if tail[0] != tail[1] and tail[0] == tail[2] == tail[4] and tail[1] == tail[3] == tail[5]:
+                        oscillating = True
+                        if self._last_entry_door:
+                            self._stalled_in_room.append(f"exit:{self._last_entry_door}")
 
         # Track visible damage deltas
         if hearts_vis and self._prev_eff_hp is not None and not episode_start and eff_hp < self._prev_eff_hp:
@@ -813,14 +930,19 @@ class Hippocampus:
         if episode_start:
             trigger = WakeTrigger.EPISODE_START
         elif room_entered:
-            trigger = WakeTrigger.ROOM_ENTERED
+            trigger = WakeTrigger.STALLED if oscillating else WakeTrigger.ROOM_ENTERED
         elif self._prev_enemies_total == 0 and enemies_total > 0:
             trigger = WakeTrigger.THREAT_APPEARED
         elif (self._prev_enemies_total > 0 and enemies_total == 0) or (
             self._prev_combat_closed and not any_combat_closed and enemies_total == 0
         ):
+            self._recent_rooms.clear()
+            self._recent_rooms.append(self.current_room)
             trigger = WakeTrigger.ROOM_CLEARED
         elif self._check_intent_completed(px, py, pickups):
+            if self.active_intent is not None and self.active_intent.target_kind in ("pickup", "pedestal"):
+                self._recent_rooms.clear()
+                self._recent_rooms.append(self.current_room)
             trigger = WakeTrigger.INTENT_COMPLETED
         elif self._damage_since_cortex >= self.damage_spike_threshold:
             trigger = WakeTrigger.DAMAGE_SPIKE
@@ -845,6 +967,7 @@ class Hippocampus:
         self._last_tiles = obs["tiles"].copy() if "tiles" in obs else None
         self._last_enemies = obs["enemies"].copy() if "enemies" in obs else None
         self._last_enemy_mask = obs["enemy_mask"].copy() if "enemy_mask" in obs else None
+        self.last_room_entered = room_entered
         return trigger
 
     def record_plan(self, intent: Intent, trigger: WakeTrigger, notes: str | None = None) -> None:

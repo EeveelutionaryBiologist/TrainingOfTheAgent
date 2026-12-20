@@ -24,7 +24,19 @@ import numpy as np
 
 from bota_harness import EpisodeResult, Player, Scenario, StepData, Task, TestRoom, load_scenario
 
-from .intent import DOOR_TARGET_XY, GRID_COLS, GRID_ROWS, INTENT_DIM, Intent, IntentMode, TILE_PX, encode_intent_batch_np, encode_intent_grid_np
+from .intent import (
+    DOOR_TARGET_XY,
+    GRID_COLS,
+    GRID_ROWS,
+    INTENT_DIM,
+    Intent,
+    IntentMode,
+    TILE_PX,
+    encode_geodesic_grid_np,
+    encode_intent_batch_np,
+    encode_intent_grid_np,
+    shortest_path_field,
+)
 
 # Reviewed obs_v3 room layouts grouped by difficulty (all use only floor/wall/rock/block/pit/spikes/prop).
 LIGHT_LAYOUTS = ("empty", "four_rocks", "pillars", "scatter", "arena_corners")
@@ -494,35 +506,16 @@ class Goal0cMixTask(BaseCombatTask):
         return out
 
 
-def _shortest_path_field(tiles: np.ndarray, target_col: int, target_row: int) -> np.ndarray:
-    """Weighted shortest-path distance (in tile units) to `(target_col, target_row)` on the 9x15 tile grid.
-
-    Floor(0) and door(6) cost 1.0; spikes(5) cost 6.0 (strongly prefers routing around spikes);
-    walls/rocks/blocks/pits/props/cacti are impassable (inf). Runs in ~0.05 ms per waypoint.
-    """
-    dist = np.full((GRID_ROWS, GRID_COLS), np.inf, dtype=np.float64)
-    dist[target_row, target_col] = 0.0
-    pq: list[tuple[float, int, int]] = [(0.0, target_col, target_row)]
-    while pq:
-        d, c, r = heapq.heappop(pq)
-        if d > dist[r, c]:
-            continue
-        for dc, dr in ((0, -1), (1, 0), (0, 1), (-1, 0)):
-            nc, nr = c + dc, r + dr
-            if not (0 <= nc < GRID_COLS and 0 <= nr < GRID_ROWS):
-                continue
-            t = int(tiles[nr, nc])
-            if t in (0, 6):
-                step_cost = 1.0
-            elif t == 5:
-                step_cost = 6.0
-            else:
-                continue
-            nd = d + step_cost
-            if nd < dist[nr, nc]:
-                dist[nr, nc] = nd
-                heapq.heappush(pq, (nd, nc, nr))
-    return dist
+def _shortest_path_field(
+    tiles: np.ndarray,
+    target_col: int,
+    target_row: int,
+    *,
+    floating: bool = False,
+    spike_cost: float = 6.0,
+) -> np.ndarray:
+    """Weighted shortest-path distance (in tile units) to `(target_col, target_row)` on the 9x15 tile grid."""
+    return shortest_path_field(tiles, target_col, target_row, floating=floating, spike_cost=spike_cost)
 
 
 def _nav_distance_px(dist_field: np.ndarray | None, px: float, py: float, tx: float, ty: float) -> float:
@@ -596,6 +589,8 @@ class Goal1CerebellumTask(BaseCombatTask):
         danger_close_penalty: float = 0.0,
         maze_nav_prob: float = 0.50,
         boss_waypoint_prob: float = 0.0,
+        nav_randomize_state: bool = False,
+        goal_grid_mode: str = "onehot",
     ):
         super().__init__(reward_cfg)
         w = np.asarray(weights, dtype=np.float64)
@@ -621,6 +616,8 @@ class Goal1CerebellumTask(BaseCombatTask):
         self.danger_close_penalty = float(danger_close_penalty)
         self.maze_nav_prob = float(maze_nav_prob)
         self.boss_waypoint_prob = float(boss_waypoint_prob)
+        self.nav_randomize_state = bool(nav_randomize_state)
+        self.goal_grid_mode = str(goal_grid_mode)
 
         self._combat_rehearsal = Goal0cMixTask(
             reward_cfg=self.reward_cfg,
@@ -814,7 +811,19 @@ class Goal1CerebellumTask(BaseCombatTask):
             else:
                 layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
                 self._env_special_nav[env_index] = True
-            player = self._augment_player(rng, None, allow_passive=True)
+            nav_player: Player | None = None
+            if self.nav_randomize_state:
+                max_hp = int(rng.choice([6, 6, 6, 8]))
+                hp = int(rng.integers(1, max_hp + 1))
+                nav_player = Player(
+                    health=hp,
+                    max_health=max_hp,
+                    guardrails=int(rng.choice([0, 0, 1, 2])),
+                    credits=int(rng.integers(0, 20)),
+                    pushes=int(rng.integers(0, 4)),
+                    approvals=int(rng.integers(0, 3)),
+                )
+            player = self._augment_player(rng, nav_player, allow_passive=True)
             return TestRoom(
                 depth=1,
                 enemies=(),
@@ -978,7 +987,24 @@ class Goal1CerebellumTask(BaseCombatTask):
         self._ensure_nav_buffers(n)
         player_xy = obs["player"][:, :2]
         goal_vec = encode_intent_batch_np(self._intents, player_xy)
-        goal_grid = np.stack([encode_intent_grid_np(it) for it in self._intents], axis=0)
+        if self.goal_grid_mode == "geodesic":
+            gg_list: list[np.ndarray] = []
+            for i, it in enumerate(self._intents):
+                if it.mode != IntentMode.GOTO_POINT:
+                    gg_list.append(np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32))
+                else:
+                    floating = bool(obs["player"][i, 7] > 0.5)
+                    gg_list.append(
+                        encode_geodesic_grid_np(
+                            it,
+                            obs["tiles"][i],
+                            floating=floating,
+                            dist_field=None if floating else self._dist_fields[i],
+                        )
+                    )
+            goal_grid = np.stack(gg_list, axis=0)
+        else:
+            goal_grid = np.stack([encode_intent_grid_np(it) for it in self._intents], axis=0)
         return goal_vec, goal_grid
 
     def should_bootstrap_timeout(self) -> np.ndarray:
@@ -1187,6 +1213,8 @@ class Goal1CerebellumTask(BaseCombatTask):
         out["danger_close_penalty"] = self.danger_close_penalty
         out["maze_nav_prob"] = self.maze_nav_prob
         out["boss_waypoint_prob"] = self.boss_waypoint_prob
+        out["nav_randomize_state"] = self.nav_randomize_state
+        out["goal_grid_mode"] = self.goal_grid_mode
         return out
 
 

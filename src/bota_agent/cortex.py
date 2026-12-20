@@ -19,8 +19,31 @@ import torch
 import torch.nn.functional as F
 
 from .hippocampus import DOOR_DIRS, Hippocampus, HippocampusSnapshot, RoomMemory, WakeTrigger
-from .intent import DOOR_STEP, INTENT_DIM, Intent, IntentMode, encode_intent_batch_np, encode_intent_grid_np
-from .model import ControlNet, P_X, P_Y, configure_device, load_obs_vocab, obs_to_torch
+from .intent import (
+    DOOR_STEP,
+    GRID_COLS,
+    GRID_ROWS,
+    INTENT_DIM,
+    Intent,
+    IntentMode,
+    TILE_PX,
+    encode_geodesic_grid_np,
+    encode_intent_batch_np,
+    encode_intent_grid_np,
+)
+from .model import (
+    ControlNet,
+    H_CLOCK,
+    P_FLOAT,
+    P_GUARD,
+    P_HEARTS_VIS,
+    P_HP,
+    P_X,
+    P_Y,
+    configure_device,
+    load_obs_vocab,
+    obs_to_torch,
+)
 from .policy import Policy, episode_rng
 
 # Pickups that are always beneficial to collect when free (price == 0).
@@ -219,13 +242,19 @@ class AlgorithmicCortex:
             self._skipped_targets.clear()
             self._stalled_doors.clear()
 
-        # Record stalled target so we break loops cleanly.
-        if trigger == WakeTrigger.STALLED and snapshot.active_intent is not None:
-            ai = snapshot.active_intent
-            if ai.target_kind in ("pickup", "pedestal"):
-                self._skipped_targets.add((snapshot.current_room, ai.label))
-            elif ai.target_kind == "door" and ai.door_dir:
-                self._stalled_doors.add((snapshot.current_room, ai.door_dir))
+        # Record stalled target (or doorway oscillation) so we break loops cleanly.
+        if trigger == WakeTrigger.STALLED:
+            if snapshot.active_intent is not None:
+                ai = snapshot.active_intent
+                if ai.target_kind in ("pickup", "pedestal"):
+                    self._skipped_targets.add((snapshot.current_room, ai.label))
+                elif ai.target_kind == "door" and ai.door_dir:
+                    self._stalled_doors.add((snapshot.current_room, ai.door_dir))
+            for lbl in snapshot.stalled_in_room:
+                if lbl.startswith("exit:"):
+                    d_name = lbl.split(":", 1)[1].split(" ", 1)[0]
+                    if d_name in DOOR_DIRS:
+                        self._stalled_doors.add((snapshot.current_room, d_name))
         elif trigger == WakeTrigger.ROOM_ENTERED:
             self._stalled_doors.clear()
 
@@ -311,6 +340,8 @@ class _TwoLayerState:
     hidden: torch.Tensor | None
     rngs: list[np.random.Generator | None] = field(default_factory=list)
     episode_keys: list[Any] = field(default_factory=list)
+    room_entry_clock: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    goal_grid_cache: list[tuple[Any, np.ndarray] | None] = field(default_factory=list)
     decision_log: list[dict[str, Any]] = field(default_factory=list)
     cortex_calls: int = 0
     trigger_counts: dict[str, int] = field(default_factory=dict)
@@ -369,6 +400,8 @@ class TwoLayerPolicy(Policy):
             hidden=self.cerebellum.initial_hidden(n_envs, device=self.device),
             rngs=[None] * n_envs,
             episode_keys=[None] * n_envs,
+            room_entry_clock=np.zeros(n_envs, dtype=np.float64),
+            goal_grid_cache=[None] * n_envs,
         )
 
     def reset(self, state: _TwoLayerState, mask: np.ndarray, episode_keys: Sequence[Any]) -> _TwoLayerState:
@@ -384,20 +417,39 @@ class TwoLayerPolicy(Policy):
             state.intents[i] = Intent.combat()
             state.rngs[i] = episode_rng(self.seed, episode_keys[i])
             state.episode_keys[i] = episode_keys[i]
+            state.room_entry_clock[i] = 0.0
+            state.goal_grid_cache[i] = None
         return state
 
     @torch.no_grad()
     def act(self, obs: Mapping[str, np.ndarray], state: _TwoLayerState) -> tuple[np.ndarray, _TwoLayerState]:
         n = obs["player"].shape[0]
+        cfg = self.cerebellum.cfg
+        hud_for_net: np.ndarray | None = obs["hud"].copy() if cfg.room_clock else None
+
         # 1. Layer 2 (`Hippocampus` + event-driven `Cortex`) per environment
         for i in range(n):
             single_obs = {k: v[i] for k, v in obs.items()}
-            trigger = state.hippocampi[i].observe(single_obs)
+            hip = state.hippocampi[i]
+            trigger = hip.observe(single_obs)
+
+            # Fair room-relative clock & optional room-entry GRU hidden reset for Cerebellum
+            clk = float(obs["hud"][i, H_CLOCK])
+            if hip.last_room_entered or clk < state.room_entry_clock[i]:
+                state.room_entry_clock[i] = clk
+                state.goal_grid_cache[i] = None
+                if cfg.reset_hidden_on_room and state.hidden is not None and trigger != WakeTrigger.EPISODE_START:
+                    state.hidden = state.hidden.clone()
+                    state.hidden[:, i, :] = 0.0
+            if hud_for_net is not None:
+                hud_for_net[i, H_CLOCK] = max(0.0, clk - state.room_entry_clock[i])
+
             if trigger is not None:
-                snap = state.hippocampi[i].snapshot()
+                snap = hip.snapshot()
                 decision = state.cortices[i].plan(snap, trigger)
-                state.hippocampi[i].record_plan(decision.intent, trigger, notes=decision.notes)
+                hip.record_plan(decision.intent, trigger, notes=decision.notes)
                 state.intents[i] = decision.intent
+                state.goal_grid_cache[i] = None
                 state.cortex_calls += 1
                 state.trigger_counts[trigger.value] = state.trigger_counts.get(trigger.value, 0) + 1
                 log_entry: dict[str, Any] = {
@@ -422,19 +474,47 @@ class TwoLayerPolicy(Policy):
                 state.decision_log.append(log_entry)
 
         # 2. Layer 1 (`Cerebellum`) vectorized 15 Hz motor forward pass
-        t_obs = obs_to_torch(obs, self.device, include_items=self.cerebellum.cfg.use_items)
+        obs_for_net: Mapping[str, np.ndarray] = obs
+        if hud_for_net is not None:
+            obs_for_net = dict(obs)
+            obs_for_net["hud"] = hud_for_net  # type: ignore[index]
+        t_obs = obs_to_torch(obs_for_net, self.device, include_items=cfg.use_items)
         macro_goal: torch.Tensor | None = None
         goal_grid: torch.Tensor | None = None
-        if self.cerebellum.cfg.goal_dim > 0:
-            if self.cerebellum.cfg.goal_dim != INTENT_DIM:
+        if cfg.goal_dim > 0:
+            if cfg.goal_dim != INTENT_DIM:
                 raise ValueError(
-                    f"Cerebellum goal_dim={self.cerebellum.cfg.goal_dim} does not match INTENT_DIM={INTENT_DIM}"
+                    f"Cerebellum goal_dim={cfg.goal_dim} does not match INTENT_DIM={INTENT_DIM}"
                 )
             player_xy = np.stack([obs["player"][:, P_X], obs["player"][:, P_Y]], axis=-1)
             goal_np = encode_intent_batch_np(state.intents, player_xy)
             macro_goal = torch.from_numpy(goal_np).to(self.device, non_blocking=True)
-        if self.cerebellum.cfg.use_goal_grid:
-            gg_np = np.stack([encode_intent_grid_np(it) for it in state.intents], axis=0)
+        if cfg.use_goal_grid:
+            if cfg.goal_grid_mode == "geodesic":
+                gg_list: list[np.ndarray] = []
+                for i, it in enumerate(state.intents):
+                    if it.mode != IntentMode.GOTO_POINT:
+                        gg_list.append(np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32))
+                        continue
+                    floating = bool(obs["player"][i, P_FLOAT] > 0.5)
+                    hearts_vis = bool(obs["player"][i, P_HEARTS_VIS] > 0.5)
+                    eff_hp = float(obs["player"][i, P_HP]) + float(obs["player"][i, P_GUARD])
+                    spike_cost = 8.0 if (hearts_vis and eff_hp <= 2.0) else 4.0
+                    tc = int(np.clip(it.target_x // TILE_PX, 0, GRID_COLS - 1))
+                    tr = int(np.clip(it.target_y // TILE_PX, 0, GRID_ROWS - 1))
+                    cache_key = (state.hippocampi[i].current_room, tc, tr, floating, spike_cost)
+                    cached = state.goal_grid_cache[i]
+                    if cached is not None and cached[0] == cache_key:
+                        gg_list.append(cached[1])
+                    else:
+                        gg_i = encode_geodesic_grid_np(
+                            it, obs["tiles"][i], floating=floating, spike_cost=spike_cost
+                        )
+                        state.goal_grid_cache[i] = (cache_key, gg_i)
+                        gg_list.append(gg_i)
+                gg_np = np.stack(gg_list, axis=0)
+            else:
+                gg_np = np.stack([encode_intent_grid_np(it) for it in state.intents], axis=0)
             goal_grid = torch.from_numpy(gg_np).to(self.device, non_blocking=True)
 
         logits, _, next_h = self.cerebellum.forward_step(

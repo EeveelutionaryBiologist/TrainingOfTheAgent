@@ -33,8 +33,12 @@ from .evaluate import evaluate, load_suite, write_run
 from .intent import GRID_COLS, GRID_ROWS, INTENT_DIM
 from .model import (
     ControlNet,
+    H_CLOCK,
     ModelConfig,
     OBS_KEYS_REQUIRED,
+    P_FRESH,
+    P_X,
+    P_Y,
     TorchPolicy,
     configure_device,
     load_state_dict_compat,
@@ -449,10 +453,26 @@ def train_ppo(
         obs_keys = list(OBS_KEYS_REQUIRED) + (["items", "item_mask"] if m_cfg.use_items else [])
         obs, info = env.reset(seed=cfg.seed)
         has_goal_task = bool(getattr(train_task, "supports_macro_goal", False))
+        if has_goal_task and hasattr(train_task, "goal_grid_mode"):
+            # Keep task goal_grid encoding aligned with ModelConfig (e.g. "geodesic" vs "onehot").
+            train_task.goal_grid_mode = m_cfg.goal_grid_mode  # type: ignore[attr-defined]
         if has_goal_task:
             train_task.on_reset_obs(obs, info["probe"], env.probe_names)  # type: ignore[attr-defined]
         else:
             train_task.on_reset(info["probe"], env.probe_names)
+
+        use_room_clock = bool(m_cfg.room_clock)
+        reset_h_on_room = bool(m_cfg.reset_hidden_on_room)
+        room_entry_clock = obs["hud"][:, H_CLOCK].astype(np.float64).copy()
+
+        def _net_obs_np(raw_obs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+            if not use_room_clock:
+                return raw_obs
+            out = dict(raw_obs)
+            hud_c = raw_obs["hud"].copy()
+            hud_c[:, H_CLOCK] = np.maximum(0.0, hud_c[:, H_CLOCK].astype(np.float64) - room_entry_clock).astype(np.float32)
+            out["hud"] = hud_c
+            return out
 
         use_goal_vec = m_cfg.goal_dim > 0
         use_goal_grid = m_cfg.use_goal_grid
@@ -526,8 +546,9 @@ def train_ppo(
                     assert h is not None
                     chunk_h0[t // L].copy_(h)
 
+                net_obs = _net_obs_np(obs)
                 for k in obs_keys:
-                    obs_buf[k][t] = obs[k]
+                    obs_buf[k][t] = net_obs[k]
                 resets_buf[t] = is_reset_obs
 
                 gv_np, gg_np = _current_goals(obs)
@@ -536,7 +557,7 @@ def train_ppo(
                 if goal_grid_buf is not None and gg_np is not None:
                     goal_grid_buf[t] = gg_np
 
-                t_obs = obs_to_torch(obs, device, include_items=m_cfg.use_items)
+                t_obs = obs_to_torch(net_obs, device, include_items=m_cfg.use_items)
                 t_goal = torch.from_numpy(gv_np).to(device, non_blocking=True) if gv_np is not None else None
                 t_ggrid = torch.from_numpy(gg_np).to(device, non_blocking=True) if gg_np is not None else None
                 act_t, lp_t, _, val_t, next_h = net.act_step(t_obs, h, macro_goal=t_goal, goal_grid=t_ggrid)
@@ -545,6 +566,16 @@ def train_ppo(
                 next_obs, rew, term, trunc, info = env.step(act_np)
                 was_reset = info["reset"]
                 valid = ~was_reset
+
+                # Detect room transitions (door/warp crossings + resets) for room-relative clock & GRU reset
+                next_clk = next_obs["hud"][:, H_CLOCK].astype(np.float64)
+                jumped_room = (
+                    (np.abs(next_obs["player"][:, P_X] - obs["player"][:, P_X]) > 280.0)
+                    | (np.abs(next_obs["player"][:, P_Y] - obs["player"][:, P_Y]) > 220.0)
+                )
+                room_entered = was_reset | (next_obs["player"][:, P_FRESH] > 0.5) | jumped_room | (next_clk < room_entry_clock)
+                if room_entered.any():
+                    room_entry_clock[room_entered] = next_clk[room_entered]
 
                 # Snapshot per-env timeout-bootstrap eligibility BEFORE goal state updates on reset
                 if has_goal_task:
@@ -564,8 +595,12 @@ def train_ppo(
                     trunc_boot = valid & trunc & (info["reason"] == TIME_LIMIT_REASON_ID) & boot_mask
                     if trunc_boot.any():
                         b_idx = np.flatnonzero(trunc_boot)
-                        b_obs = obs_to_torch(_slice_obs_np(next_obs, b_idx), device, include_items=m_cfg.use_items)
+                        b_net_obs = _net_obs_np(next_obs)
+                        b_obs = obs_to_torch(_slice_obs_np(b_net_obs, b_idx), device, include_items=m_cfg.use_items)
                         b_h = next_h[:, b_idx] if next_h is not None else None
+                        if reset_h_on_room and b_h is not None and room_entered[b_idx].any():
+                            b_h = b_h.clone()
+                            b_h[:, room_entered[b_idx], :] = 0.0
                         b_gv, b_gg = _current_goals(next_obs)
                         b_goal = torch.from_numpy(b_gv[b_idx]).to(device, non_blocking=True) if b_gv is not None else None
                         b_ggrid = torch.from_numpy(b_gg[b_idx]).to(device, non_blocking=True) if b_gg is not None else None
@@ -575,12 +610,13 @@ def train_ppo(
 
                 dones_buf[t] = valid & (term | trunc)
 
-                # Reset GRU hidden state for envs that just completed a dummy autoreset step
-                if was_reset.any() and next_h is not None:
-                    r_idx = np.flatnonzero(was_reset)
+                # Reset GRU hidden state on episode autoreset (and on room entry when reset_hidden_on_room=True)
+                h_reset_mask = (was_reset | room_entered) if reset_h_on_room else was_reset
+                if h_reset_mask.any() and next_h is not None:
+                    r_idx = np.flatnonzero(h_reset_mask)
                     next_h = next_h.clone()
                     next_h[:, r_idx, :] = 0.0
-                is_reset_obs = was_reset.copy()
+                is_reset_obs = h_reset_mask.copy()
                 h = next_h
                 obs = next_obs
 
@@ -606,7 +642,7 @@ def train_ppo(
 
             # Bootstrap value at end of rollout for ongoing episodes
             with torch.no_grad():
-                last_obs_t = obs_to_torch(obs, device, include_items=m_cfg.use_items)
+                last_obs_t = obs_to_torch(_net_obs_np(obs), device, include_items=m_cfg.use_items)
                 l_gv, l_gg = _current_goals(obs)
                 l_goal = torch.from_numpy(l_gv).to(device, non_blocking=True) if l_gv is not None else None
                 l_ggrid = torch.from_numpy(l_gg).to(device, non_blocking=True) if l_gg is not None else None

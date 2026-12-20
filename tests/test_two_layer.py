@@ -433,3 +433,169 @@ def test_cerebellum_v4_config_and_active_items():
         assert obs2["player"].shape == (29,)
     finally:
         env.close()
+
+
+def test_geodesic_goal_grid_routes_around_walls_and_pits():
+    """Fair geodesic goal_grid encodes monotonic exp(-d/8) paths around rocks/pits and respects flight."""
+    from bota_agent.intent import GRID_COLS, GRID_ROWS, encode_geodesic_grid_np
+
+    tiles = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.int32)
+    tiles[0, :] = 1; tiles[-1, :] = 1; tiles[:, 0] = 1; tiles[:, -1] = 1
+    tiles[4, 14] = 6  # right door
+    # Vertical rock wall at col 7 rows 2..6 (leaving rows 1 & 7 open) and a pit at col 5 row 4
+    tiles[2:7, 7] = 2
+    tiles[4, 5] = 4
+
+    # COMBAT -> exact zeros
+    g_comb = encode_geodesic_grid_np(Intent.combat(), tiles)
+    assert np.all(g_comb == 0.0)
+
+    # GOTO_POINT right door -> target is 1.0, rock/pit are 0.0, corridor around wall (row 1) > blocked dead-end
+    it = Intent.exit_door("right")
+    g_walk = encode_geodesic_grid_np(it, tiles, floating=False)
+    assert np.isclose(g_walk[4, 14], 1.0)
+    assert g_walk[4, 7] == 0.0  # rock impassable
+    assert g_walk[4, 5] == 0.0  # pit impassable while walking
+    # Standing just left of the rock wall at (6, 4), moving UP toward row 1 gap must be higher potential than staying at (6, 4)
+    assert g_walk[3, 6] > g_walk[4, 6] > 0.0
+    assert g_walk[1, 7] > g_walk[2, 6]
+
+    # With floating=True, pit at (5, 4) becomes passable (> 0)
+    g_fly = encode_geodesic_grid_np(it, tiles, floating=True)
+    assert g_fly[4, 5] > 0.0
+    assert g_fly[4, 7] == 0.0  # rocks still impassable when floating
+
+
+def test_hippocampus_warp_pipe_relocalization_and_doorway_oscillation():
+    """Hippocampus relocalizes Warp Pipe teleports via fair 7x5 minimap and breaks A<->B doorway loops."""
+    vocab = load_obs_vocab("v5")
+    hip = Hippocampus(vocab, decisions_per_sec=15.0)
+
+    def _obs(px, py, *, fresh=0.0, doors_present=("up", "left"), mm_cells=()):
+        o = {
+            "player": np.zeros(29, dtype=np.float32),
+            "hud": np.zeros(11, dtype=np.float32),
+            "doors": np.zeros((4, 5), dtype=np.float32),
+            "pickups": np.zeros((16, 11), dtype=np.float32),
+            "pickup_mask": np.zeros(16, dtype=bool),
+            "enemies": np.zeros((32, 20), dtype=np.float32),
+            "enemy_mask": np.zeros(32, dtype=bool),
+            "tiles": np.zeros((9, 15), dtype=np.int32),
+            "minimap": np.zeros((5, 7, 8), dtype=np.float32),
+            "items": np.zeros(64, dtype=np.int32),
+            "item_mask": np.zeros(64, dtype=bool),
+        }
+        o["player"][0] = px; o["player"][1] = py; o["player"][4] = fresh
+        o["player"][8] = 1.0; o["player"][9] = 6.0; o["player"][10] = 6.0
+        o["hud"][0] = 1.0; o["hud"][2] = 1.0  # depth=1, minimap_visible=1
+        d_order = ("up", "right", "down", "left")
+        for idx, d in enumerate(d_order):
+            if d in doors_present:
+                o["doors"][idx, 0] = 1.0; o["doors"][idx, 1] = 1.0
+        for dr, dc, st_id, links in mm_cells:
+            r, c = 2 + dr, 3 + dc
+            o["minimap"][r, c, 0] = st_id
+            for l_d in links:
+                o["minimap"][r, c, 2 + d_order.index(l_d)] = 1.0
+        return o
+
+    # 1. Start at (0,0) with up+left doors -> go left to (-1,0) with right+down+left -> back to (0,0) -> up to (0,-1) with right+down
+    hip.observe(_obs(480, 288, fresh=1.0, doors_present=("up", "left"),
+                     mm_cells=[(0, 0, 3, ("up", "left")), (-1, 0, 1, ("down",)), (0, -1, 1, ("right",))]))
+    hip.observe(_obs(60, 288, doors_present=("up", "left")))
+    hip.observe(_obs(880, 288, fresh=1.0, doors_present=("right", "down", "left"),
+                     mm_cells=[(0, 0, 3, ("right", "down", "left")), (0, 1, 2, ("up", "left"))]))
+    assert hip.current_room == (-1, 0)
+    hip.observe(_obs(880, 288, doors_present=("right", "down", "left")))
+    hip.observe(_obs(80, 288, fresh=1.0, doors_present=("up", "left"),
+                     mm_cells=[(0, 0, 3, ("up", "left")), (0, -1, 2, ("right", "down", "left"))]))
+    assert hip.current_room == (0, 0)
+    hip.observe(_obs(480, 50, doors_present=("up", "left")))
+    hip.observe(_obs(480, 490, fresh=1.0, doors_present=("right", "down"),
+                     mm_cells=[(0, 0, 3, ("right", "down")), (1, 0, 2, ("up", "left")), (1, -1, 2, ("right", "down", "left"))]))
+    assert hip.current_room == (0, -1)
+
+    # 2. Simulate Warp Pipe jump from (832, 475) in (0,-1) -> (480, 416) fresh=1 in (-1,0)!
+    # Previously dx = -352 tricked Hippocampus into stepping (+1, 0) -> (1, -1). Now minimap relocalizes to (-1, 0)!
+    hip.observe(_obs(832, 475, doors_present=("right", "down")))
+    trig = hip.observe(_obs(480, 416, fresh=1.0, doors_present=("right", "down", "left"),
+                            mm_cells=[(0, 0, 3, ("right", "down", "left")), (0, 1, 2, ("up", "left")), (-1, 1, 2, ("right", "down"))]))
+    assert trig == WakeTrigger.ROOM_ENTERED
+    assert hip.current_room == (-1, 0), f"Warp Pipe should relocalize to (-1, 0), got {hip.current_room}"
+
+    # 3. Verify A <-> B doorway oscillation fires STALLED after 3 round-trips without progress
+    hip2 = Hippocampus(vocab, decisions_per_sec=15.0)
+    hip2.observe(_obs(480, 288, fresh=1.0, doors_present=("right",)))
+    saw_osc_stall = False
+    for _ in range(4):
+        hip2.observe(_obs(890, 288, doors_present=("right",)))
+        t_ab = hip2.observe(_obs(70, 288, fresh=1.0, doors_present=("left", "up")))
+        if t_ab == WakeTrigger.STALLED:
+            saw_osc_stall = True
+            break
+        hip2.observe(_obs(70, 288, doors_present=("left", "up")))
+        t_ba = hip2.observe(_obs(890, 288, fresh=1.0, doors_present=("right",)))
+        if t_ba == WakeTrigger.STALLED:
+            saw_osc_stall = True
+            break
+    assert saw_osc_stall, "A<->B doorway oscillation must trigger WakeTrigger.STALLED"
+
+
+def test_late_clock_low_hp_cleared_nav_invariance_and_v5_config():
+    """Regression test: with room_clock=True & reset_hidden_on_room=True, Cerebellum logits after room entry
+    are invariant to raw run clock (5s vs 450s) and long prior hidden state, and v5 YAML loads cleanly.
+    """
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.tasks import Goal1CerebellumTask, make_task
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal1_cerebellum_v5.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and mod_y.goal_grid_mode == "geodesic" and mod_y.room_clock is True and mod_y.reset_hidden_on_room is True
+    assert ppo_y.task_kwargs["nav_randomize_state"] is True
+
+    # Verify Bucket-4 randomizes HP & resources (no full-HP bucket shortcut)
+    task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
+    assert isinstance(task, Goal1CerebellumTask)
+    rng = np.random.default_rng(7)
+    nav_hps: set[int] = set()
+    for ep in range(120):
+        sc = task.scenario(rng, 0, ep)
+        if isinstance(sc, TestRoom) and not sc.enemies and not sc.boss and isinstance(sc.player, Player) and sc.player.health is not None:
+            nav_hps.add(int(sc.player.health))
+    assert len(nav_hps) >= 4 and min(nav_hps) <= 2, f"expected randomized low HP in Bucket 4, got {nav_hps}"
+
+    # Verify TwoLayerPolicy produces identical deterministic action at clock=5s vs clock=450s on room entry
+    torch.manual_seed(0)
+    net = ControlNet(mod_y)
+    pol_early = TwoLayerPolicy(net, AlgorithmicCortex, device="cpu", deterministic=True, seed=0)
+    pol_late = TwoLayerPolicy(net, AlgorithmicCortex, device="cpu", deterministic=True, seed=0)
+
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=(), layout="four_rocks", door="right", player=Player(health=2, max_health=6), end_on=())), frame_skip=4)
+    try:
+        obs0, _ = env.reset(seed=0)
+        b_early = {k: v[None].copy() for k, v in obs0.items()}
+        b_late = {k: v[None].copy() for k, v in obs0.items()}
+        b_early["hud"][0, 1] = 5.0
+        b_late["hud"][0, 1] = 450.0
+
+        st_e = pol_early.initial_state(1); pol_early.reset(st_e, np.ones(1, bool), ["early"])
+        st_l = pol_late.initial_state(1); pol_late.reset(st_l, np.ones(1, bool), ["late"])
+
+        act_e, st_e = pol_early.act(b_early, st_e)
+        act_l, st_l = pol_late.act(b_late, st_l)
+        assert np.array_equal(act_e, act_l), f"expected clock-invariant action, got early={act_e} late={act_l}"
+        assert st_l.room_entry_clock[0] == 450.0
+
+        # Simulate a room transition after corrupting hidden state -> reset_hidden_on_room clears h & matches fresh h=0
+        assert st_e.hidden is not None and st_l.hidden is not None
+        st_e.hidden.zero_()
+        st_l.hidden.fill_(3.5)
+        b_e2 = {k: v.copy() for k, v in b_early.items()}; b_e2["hud"][0, 1] = 20.0; b_e2["player"][0, 4] = 1.0
+        b_l2 = {k: v.copy() for k, v in b_late.items()}; b_l2["hud"][0, 1] = 510.0; b_l2["player"][0, 4] = 1.0
+        act_e2, st_e = pol_early.act(b_e2, st_e)
+        act_l2, st_l = pol_late.act(b_l2, st_l)
+        assert np.array_equal(act_e2, act_l2), f"expected identical post-room-entry action, got {act_e2} vs {act_l2}"
+        assert st_l.room_entry_clock[0] == 510.0
+    finally:
+        env.close()

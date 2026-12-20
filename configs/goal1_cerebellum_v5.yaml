@@ -1,0 +1,83 @@
+# Goal 1 Stage 5 — Room-Relative Clock + Geodesic `goal_grid` + Anti-Shortcut Nav (`Cerebellum v5`).
+# Warm-starts from `checkpoints/goal1_v3_obs_v5.pt` (48.8% baseline / 71.6% clock+reset Floor-1, 100% stakeholder, 98.5% monolith).
+# Implements Steps 1-4 of the 2026-12-20 static-pathing diagnosis:
+#   1. `room_clock: true` + `reset_hidden_on_room: true` (train & eval aligned): eliminates the 120s run-clock OOD cliff.
+#   2. `nav_randomize_state: true`: randomizes HP, guardrails, credits, pushes, approvals in Bucket 4 so no bucket shortcut exists.
+#   3. `goal_grid_mode: geodesic`: replaces sparse one-hot target tile with fair `exp(-d/8)` shortest-path field from `obs_v5.tiles`
+#      (zero extra parameters, exact reward-observation alignment, handles arbitrary mazes in both cleared & contested rooms).
+#   4. Paired with Warp-Pipe minimap relocalization & A->B->A doorway-loop detection in `Hippocampus` / `Cortex`.
+#
+# Run from TrainingOfTheAgent/:
+#   uv run bota-agent train --config configs/goal1_cerebellum_v5.yaml
+
+name: goal1_cerebellum_v5
+task: goal1_cerebellum
+init: checkpoints/goal1_v3_obs_v5.pt
+seed: 5
+
+task_kwargs:
+  # [room+hallucination+lowHP, monolith, stakeholder, stakeholder_scaffold, cleared_nav(geodesic+randHP), contested_nav]
+  weights: [0.30, 0.14, 0.12, 0.02, 0.30, 0.12]
+  boss_scaffold_dps: true
+  randomize_door: true
+  nav_potential: 2.5
+  waypoint_bonus: 2.0
+  door_exit_bonus: 3.5
+  door_prob: 0.65
+  low_hp_prob: 0.55
+  active_item_prob: 0.30
+  passive_item_prob: 0.20
+  danger_close_px: 88.0
+  danger_close_penalty: 0.015
+  maze_nav_prob: 0.60
+  boss_waypoint_prob: 0.45
+  nav_randomize_state: true
+  goal_grid_mode: geodesic
+
+model:
+  core: gru
+  goal_dim: 9
+  use_goal_grid: true
+  goal_grid_mode: geodesic
+  room_clock: true
+  reset_hidden_on_room: true
+
+reward:
+  version: 5
+  gamma: 0.996
+  hp_potential: 1.0
+  boss_hp_potential: 4.0
+  clear_bonus: 3.0
+  clean_hp_bonus: 2.4
+  hitless_bonus: 1.2
+  damage_taken_penalty: 1.1
+  denied_penalty: 0.015
+  death_penalty: 4.0
+  timeout_penalty: 3.0
+
+ppo:
+  envs: 112
+  workers: 14
+  frame_skip: 4
+  total_decisions: 3500000
+  rollout_steps: 128
+  seq_len: 32
+  epochs: 4
+  minibatches: 8
+  gamma: 0.996
+  gae_lambda: 0.95
+  lr: 1.2e-4
+  lr_end: 2.0e-5
+  ent_coef: 0.008
+  ent_coef_end: 0.002
+  save_every: 49
+  eval_every: 49
+  eval_episodes: 60
+  eval_final_episodes: 200
+  eval_record: 10
+  eval_suites:
+    - full_run_floor1
+    - boss_stakeholder
+    - boss_monolith
+    - mixed_room
+    - ranged_enemies
