@@ -6,6 +6,7 @@ import math
 from collections import deque
 
 import numpy as np
+import pytest
 import torch
 
 from bota_agent import evaluate, load_suite
@@ -196,7 +197,7 @@ def test_algorithmic_cortex_clears_full_floor1_fairly():
             frame_skip=4,
         )
         hip = Hippocampus(load_obs_vocab("v5"), decisions_per_sec=15.0, stall_seconds=4.0)
-        cortex = AlgorithmicCortex(seek_treasure_first=True)
+        cortex = AlgorithmicCortex(seek_treasure_first=True, bomb_secret_walls=False)
         try:
             obs, _ = env.reset()
             intent = Intent.combat()
@@ -295,12 +296,13 @@ def test_goal1_cerebellum_ppo_smoke(tmp_path):
     """Verify Goal1CerebellumTask + goal_dim=9 + use_goal_grid=True + warm-start runs cleanly in train_ppo."""
     from pathlib import Path
     from bota_agent.config import build_train_configs
+    from bota_agent.intent import LEGACY_INTENT_DIM
     from bota_agent.ppo import PPOConfig, train_ppo
     from bota_agent.tasks import RewardConfig
 
     cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal1_cerebellum_v1.yaml"
     ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
-    assert explicit and mod_y.goal_dim == INTENT_DIM and mod_y.use_goal_grid is True
+    assert explicit and mod_y.goal_dim == LEGACY_INTENT_DIM and mod_y.use_goal_grid is True
     assert ppo_y.task == "goal1_cerebellum" and rew_y.timeout_penalty == 3.0
 
     ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "goal0c_v4_obs_v3.pt"
@@ -599,3 +601,146 @@ def test_late_clock_low_hp_cleared_nav_invariance_and_v5_config():
         assert st_l.room_entry_clock[0] == 510.0
     finally:
         env.close()
+
+
+def test_bomb_point_encoding_warm_start_and_hippocampus_lifecycle():
+    """Verify BOMB_POINT encoding (9-d legacy vs 10-d), zero-init warm-start from 9-d, and Hippocampus lifecycle."""
+    from bota_agent.intent import LEGACY_INTENT_DIM, encode_geodesic_grid_np, encode_intent_np
+    from bota_agent.model import load_state_dict_compat, obs_to_torch
+
+    # 1. Backwards-compatible encoding: column 9 is is_bomb; columns 2:9 match GOTO_POINT geometry
+    b_it = Intent.bomb_secret_wall("up", reason="open secret")
+    g_it = Intent.goto_point(b_it.target_x, b_it.target_y)
+    vb = encode_intent_np(b_it, (480.0, 288.0), goal_dim=INTENT_DIM)
+    vg = encode_intent_np(g_it, (480.0, 288.0), goal_dim=INTENT_DIM)
+    assert vb.shape == (10,) and vb[0] == 0.0 and vb[1] == 1.0 and vb[9] == 1.0
+    assert vg[0] == 0.0 and vg[1] == 1.0 and vg[9] == 0.0
+    assert np.allclose(vb[2:9], vg[2:9])
+    # Legacy 9-d checkpoint fallback still encodes without error
+    vb_leg = encode_intent_np(b_it, (480.0, 288.0), goal_dim=LEGACY_INTENT_DIM)
+    assert vb_leg.shape == (9,) and vb_leg[1] == 1.0 and np.allclose(vb_leg[2:9], vg[2:9])
+
+    # Geodesic grid works seamlessly on outer wall secret-wall target (7, 0)
+    tiles = np.zeros((9, 15), dtype=np.uint8)
+    tiles[0, :] = 1; tiles[8, :] = 1; tiles[:, 0] = 1; tiles[:, 14] = 1
+    gg = encode_geodesic_grid_np(b_it, tiles)
+    assert gg[0, 7] == pytest.approx(1.0)
+    assert gg[1, 7] == pytest.approx(np.exp(-1.0 / 8.0), rel=1e-4)
+    assert gg[1, 7] > gg[2, 7] > gg[4, 7] > 0.0
+
+    # 2. Zero-init warm-start 9-d -> 10-d preserves bit-exact step-0 GOTO_POINT & COMBAT outputs
+    torch.manual_seed(0)
+    net9 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5"), goal_dim=LEGACY_INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    net9.eval()
+    net10 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    expanded = load_state_dict_compat(net10, net9.state_dict())
+    net10.eval()
+    assert any("self_enc.net.0.weight" in e for e in expanded)
+
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=(), layout="four_rocks", door="right", end_on=())), frame_skip=4)
+    try:
+        obs, _ = env.reset(seed=0)
+        b_obs = {k: v[None] for k, v in obs.items()}
+        t_obs = obs_to_torch(b_obs, torch.device("cpu"))
+        px, py = float(obs["player"][P_X]), float(obs["player"][P_Y])
+        g9 = torch.from_numpy(encode_intent_np(g_it, (px, py), goal_dim=9)[None])
+        g10 = torch.from_numpy(encode_intent_np(g_it, (px, py), goal_dim=10)[None])
+        gg_t = torch.from_numpy(encode_geodesic_grid_np(g_it, obs["tiles"])[None])
+        with torch.no_grad():
+            l9, v9, _ = net9.forward_step(t_obs, None, macro_goal=g9, goal_grid=gg_t)
+            l10, v10, _ = net10.forward_step(t_obs, None, macro_goal=g10, goal_grid=gg_t)
+        for a, b in zip(l9, l10):
+            assert torch.allclose(a, b, atol=1e-5)
+        assert torch.allclose(v9, v10, atol=1e-5)
+    finally:
+        env.close()
+
+    # 3. Hippocampus + AlgorithmicCortex cracked-wall detection, live-bomb non-stall, and completion
+    vocab = load_obs_vocab("v5")
+    bomb_id = vocab["sprites"].index("bomb") + 1
+    hip = Hippocampus(vocab, decisions_per_sec=15.0, stall_seconds=1.0)
+    cortex = AlgorithmicCortex(bomb_secret_walls=True)
+
+    def _mk_obs(px: float, py: float, *, crack_up: bool = True, present_up: bool = False, pushes: int = 2, bomb_live: bool = False):
+        o = {
+            "player": np.zeros(29, dtype=np.float32),
+            "hud": np.zeros(11, dtype=np.float32),
+            "doors": np.zeros((4, 5), dtype=np.uint8),
+            "pickups": np.zeros((16, 11), dtype=np.float32),
+            "pickup_mask": np.zeros(16, dtype=np.uint8),
+            "enemies": np.zeros((32, 20), dtype=np.float32),
+            "enemy_mask": np.zeros(32, dtype=np.uint8),
+            "shots": np.zeros((96, 8), dtype=np.float32),
+            "shot_mask": np.zeros(96, dtype=np.uint8),
+            "tiles": tiles.copy(),
+            "minimap": np.zeros((5, 7, 8), dtype=np.uint8),
+        }
+        o["player"][0] = px; o["player"][1] = py; o["player"][8] = 1.0
+        o["player"][9] = 6.0; o["player"][10] = 6.0; o["player"][13] = float(pushes)
+        o["hud"][0] = 1.0; o["hud"][2] = 1.0
+        o["doors"][1, 0] = 1; o["doors"][1, 1] = 1  # open right door
+        if present_up:
+            o["doors"][0, 0] = 1; o["doors"][0, 1] = 6  # secret door blown open!
+        elif crack_up:
+            o["doors"][0, 4] = 1  # visible crack on up wall
+        if bomb_live:
+            o["shots"][0, 0] = float(bomb_id); o["shots"][0, 1] = 480.0; o["shots"][0, 2] = 96.0
+            o["shot_mask"][0] = 1
+        return o
+
+    t0 = hip.observe(_mk_obs(480.0, 288.0, crack_up=True, pushes=2))
+    assert t0 == WakeTrigger.EPISODE_START
+    snap0 = hip.snapshot()
+    assert "S" in snap0.room_ascii
+    dec0 = cortex.plan(snap0, t0)
+    assert dec0.intent.mode == IntentMode.BOMB_POINT and dec0.intent.door_dir == "up"
+    hip.record_plan(dec0.intent, t0)
+
+    # Retreating while bomb is ticking must NOT trigger STALLED (even past stall_seconds=1.0 = 15 dec)
+    for step_k in range(20):
+        t_tick = hip.observe(_mk_obs(480.0, 350.0 + step_k, crack_up=True, pushes=1, bomb_live=True))
+        assert t_tick is None, f"live bomb retreat should not fire trigger, got {t_tick}"
+
+    # Once bomb explodes and secret door opens -> INTENT_COMPLETED -> Cortex enters the secret room!
+    t_open = hip.observe(_mk_obs(480.0, 360.0, crack_up=False, present_up=True, pushes=1, bomb_live=False))
+    assert t_open == WakeTrigger.INTENT_COMPLETED
+    dec1 = cortex.plan(hip.snapshot(), t_open)
+    assert dec1.intent.mode == IntentMode.GOTO_POINT and dec1.intent.door_dir == "up"
+
+
+def test_bomb_point_training_bucket_and_ppo_smoke(tmp_path):
+    """Verify Bucket 6 (BOMB_POINT) config loads, rewards good placement + clean detonation, and trains in PPO."""
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.ppo import PPOConfig, train_ppo
+    from bota_agent.tasks import Goal1CerebellumTask, make_task
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal1_bomb_point_v1.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and mod_y.goal_dim == INTENT_DIM == 10 and mod_y.goal_grid_mode == "geodesic"
+    assert len(ppo_y.task_kwargs["weights"]) == 7
+
+    task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
+    assert isinstance(task, Goal1CerebellumTask)
+
+    ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "goal1_v4_obs_v5.pt"
+    ppo_cfg = PPOConfig(
+        task="goal1_cerebellum",
+        task_kwargs=dict(ppo_y.task_kwargs),
+        num_envs=8,
+        workers=2,
+        total_decisions=256,
+        rollout_steps=32,
+        seq_len=16,
+        update_epochs=1,
+        num_minibatches=2,
+        out_dir=str(tmp_path),
+        run_name="bomb_smoke",
+        init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
+        save_every_updates=1,
+        eval_every_updates=0,
+        eval_suites=(),
+        progress_bar=False,
+    )
+    run_dir = train_ppo(ppo_cfg, mod_y, rew_y)
+    assert (run_dir / "checkpoints" / "latest.pt").is_file()

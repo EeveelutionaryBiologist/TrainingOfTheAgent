@@ -591,11 +591,17 @@ class Goal1CerebellumTask(BaseCombatTask):
         boss_waypoint_prob: float = 0.0,
         nav_randomize_state: bool = False,
         goal_grid_mode: str = "onehot",
+        bomb_wall_prob: float = 0.55,
+        bomb_plant_bonus: float = 2.5,
+        bomb_clean_bonus: float = 3.0,
+        bomb_bad_penalty: float = 2.5,
+        bomb_retreat_potential: float = 1.5,
+        bomb_max_play_frames: int = 1200,
     ):
         super().__init__(reward_cfg)
         w = np.asarray(weights, dtype=np.float64)
-        if len(w) != 6 or (w < 0).any() or w.sum() <= 0:
-            raise ValueError(f"weights must be 6 non-negative numbers summing > 0, got {weights}")
+        if len(w) not in (6, 7) or (w < 0).any() or w.sum() <= 0:
+            raise ValueError(f"weights must be 6 or 7 non-negative numbers summing > 0, got {weights}")
         self.weights = tuple((w / w.sum()).tolist())
         self.max_play_frames = int(max_play_frames)
         self.boss_max_play_frames = int(boss_max_play_frames)
@@ -618,6 +624,13 @@ class Goal1CerebellumTask(BaseCombatTask):
         self.boss_waypoint_prob = float(boss_waypoint_prob)
         self.nav_randomize_state = bool(nav_randomize_state)
         self.goal_grid_mode = str(goal_grid_mode)
+        self.bomb_wall_prob = float(bomb_wall_prob)
+        self.bomb_plant_bonus = float(bomb_plant_bonus)
+        self.bomb_clean_bonus = float(bomb_clean_bonus)
+        self.bomb_bad_penalty = float(bomb_bad_penalty)
+        self.bomb_retreat_potential = float(bomb_retreat_potential)
+        self.bomb_max_play_frames = int(bomb_max_play_frames)
+        self._bomb_sprite_id = 7  # 1-based index of "bomb" in schema/obs_v5.json vocab.sprites
 
         self._combat_rehearsal = Goal0cMixTask(
             reward_cfg=self.reward_cfg,
@@ -637,6 +650,12 @@ class Goal1CerebellumTask(BaseCombatTask):
         self._nav_in_combat: np.ndarray | None = None
         self._nav_room_dmg: np.ndarray | None = None
         self._last_pushes: np.ndarray | None = None
+        self._last_dmg_taken: np.ndarray | None = None
+        self._bomb_planted: np.ndarray | None = None
+        self._bomb_good_plant: np.ndarray | None = None
+        self._bomb_xy: np.ndarray | None = None
+        self._bomb_retreat_prev_phi: np.ndarray | None = None
+        self._bomb_dmg_during_fuse: np.ndarray | None = None
         self._nav_rng = np.random.default_rng(12345)
 
     def _pick_door(self, rng: np.random.Generator) -> str | None:
@@ -682,9 +701,15 @@ class Goal1CerebellumTask(BaseCombatTask):
             self._nav_in_combat = np.zeros(n, dtype=bool)
             self._nav_room_dmg = np.zeros(n, dtype=np.float64)
             self._last_pushes = np.zeros(n, dtype=np.float64)
+            self._last_dmg_taken = np.zeros(n, dtype=np.float64)
+            self._bomb_planted = np.zeros(n, dtype=bool)
+            self._bomb_good_plant = np.zeros(n, dtype=bool)
+            self._bomb_xy = np.zeros((n, 2), dtype=np.float64)
+            self._bomb_retreat_prev_phi = np.zeros(n, dtype=np.float64)
+            self._bomb_dmg_during_fuse = np.zeros(n, dtype=np.float64)
 
     def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
-        bucket = int(rng.choice(6, p=self.weights))
+        bucket = int(rng.choice(len(self.weights), p=self.weights))
         self._env_bucket[env_index] = bucket
         self._env_special_nav[env_index] = False
         door = self._pick_door(rng)
@@ -834,6 +859,36 @@ class Goal1CerebellumTask(BaseCombatTask):
                 max_play_frames=self.nav_max_play_frames,
             )
 
+        if bucket == 6:
+            # Bucket 6: Cleared-room BOMB_POINT training (wall-crack secret doors & rock/prop demolition + safe retreat)
+            lay_roll = float(rng.random())
+            if lay_roll < 0.45:
+                layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+            elif lay_roll < 0.80:
+                layout = str(MAZE_NAV_LAYOUTS[int(rng.integers(0, len(MAZE_NAV_LAYOUTS)))])
+            else:
+                layout = str(LIGHT_LAYOUTS[int(rng.integers(0, len(LIGHT_LAYOUTS)))])
+            max_hp = int(rng.choice([6, 6, 6, 8]))
+            hp = int(rng.integers(2, max_hp + 1))
+            bomb_player = Player(
+                health=hp,
+                max_health=max_hp,
+                guardrails=int(rng.choice([0, 0, 1, 2])),
+                credits=int(rng.integers(0, 20)),
+                pushes=int(rng.choice([1, 2, 2, 3])),
+                approvals=int(rng.integers(0, 3)),
+            )
+            player = self._augment_player(rng, bomb_player, allow_passive=True)
+            return TestRoom(
+                depth=1,
+                enemies=(),
+                layout=layout,
+                door=door,
+                player=player,
+                end_on=(),
+                max_play_frames=self.bomb_max_play_frames,
+            )
+
         # Bucket 5: Contested GOTO_POINT -> COMBAT (survival-vs-goal tradeoff under fire!)
         lay_roll = float(rng.random())
         if lay_roll < 0.12:
@@ -935,13 +990,89 @@ class Goal1CerebellumTask(BaseCombatTask):
         d0 = max(_nav_distance_px(df, px, py, tx, ty), 64.0)
         return intent, df, d0
 
+    def _sample_bomb_target(
+        self,
+        tiles: np.ndarray,
+        doors: np.ndarray,
+        px: float,
+        py: float,
+    ) -> tuple[Intent, np.ndarray | None, float]:
+        """Sample a reachable wall-door-slot (secret-wall geometry) or destructible rock/prop tile to bomb."""
+        pc = int(np.clip(px // TILE_PX, 0, GRID_COLS - 1))
+        pr = int(np.clip(py // TILE_PX, 0, GRID_ROWS - 1))
+        from_player = _shortest_path_field(tiles, pc, pr)
+
+        door_fronts = {"up": (7, 1), "right": (13, 4), "down": (7, 7), "left": (1, 4)}
+        wall_cands: list[str] = []
+        for d_idx, d_name in enumerate(DOORS):
+            present = bool(doors[d_idx, 0])
+            if not present:
+                fc, fr = door_fronts[d_name]
+                if np.isfinite(from_player[fr, fc]):
+                    wall_cands.append(d_name)
+
+        rock_cands: list[tuple[int, int]] = []
+        for r in range(1, GRID_ROWS - 1):
+            for c in range(1, GRID_COLS - 1):
+                if int(tiles[r, c]) not in (2, 7, 8):
+                    continue
+                if any(
+                    0 <= c + dc < GRID_COLS
+                    and 0 <= r + dr < GRID_ROWS
+                    and np.isfinite(from_player[r + dr, c + dc])
+                    for dc, dr in ((0, -1), (1, 0), (0, 1), (-1, 0))
+                ):
+                    rock_cands.append((c, r))
+
+        pick_wall = bool(wall_cands) and (not rock_cands or self._nav_rng.random() < self.bomb_wall_prob)
+        if pick_wall:
+            d_pick = wall_cands[int(self._nav_rng.integers(0, len(wall_cands)))]
+            intent = Intent.bomb_secret_wall(d_pick, reason="train bomb secret wall")
+            tc, tr = int(intent.target_x // TILE_PX), int(intent.target_y // TILE_PX)
+            df = _shortest_path_field(tiles, tc, tr)
+            d0 = max(_nav_distance_px(df, px, py, intent.target_x, intent.target_y), 64.0)
+            return intent, df, d0
+
+        if rock_cands:
+            tc, tr = rock_cands[int(self._nav_rng.integers(0, len(rock_cands)))]
+            tx, ty = (tc + 0.5) * TILE_PX, (tr + 0.5) * TILE_PX
+            intent = Intent.bomb_point(tx, ty, label=f"train_bomb_rock:{tc},{tr}", target_kind="rock")
+            df = _shortest_path_field(tiles, tc, tr)
+            d0 = max(_nav_distance_px(df, px, py, tx, ty), 64.0)
+            return intent, df, d0
+
+        # Fallback if a layout has neither solid walls nor rocks
+        return self._sample_waypoint(tiles, doors, px, py, allow_doors=True)
+
+    def _find_live_bomb_xy(self, obs: Mapping[str, np.ndarray], i: int) -> tuple[float, float] | None:
+        shots = obs["shots"][i]
+        mask = obs["shot_mask"][i]
+        for s_idx in range(len(mask)):
+            if mask[s_idx] and int(round(float(shots[s_idx, 0]))) == self._bomb_sprite_id:
+                return float(shots[s_idx, 1]), float(shots[s_idx, 2])
+        return None
+
     def _init_env_goal(self, i: int, obs: Mapping[str, np.ndarray]) -> None:
         assert self._nav_init_dist is not None and self._nav_prev_phi is not None and self._is_nav_only is not None
         assert self._nav_in_combat is not None and self._nav_room_dmg is not None
+        assert self._bomb_planted is not None and self._bomb_good_plant is not None
+        assert self._bomb_retreat_prev_phi is not None and self._bomb_dmg_during_fuse is not None
         bucket = self._env_bucket.get(i, 0)
         self._nav_in_combat[i] = False
         self._nav_room_dmg[i] = 0.0
-        if bucket in (4, 5):
+        self._bomb_planted[i] = False
+        self._bomb_good_plant[i] = False
+        self._bomb_retreat_prev_phi[i] = 0.0
+        self._bomb_dmg_during_fuse[i] = 0.0
+        if bucket == 6:
+            px, py = float(obs["player"][i, 0]), float(obs["player"][i, 1])
+            intent, df, d0 = self._sample_bomb_target(obs["tiles"][i], obs["doors"][i], px, py)
+            self._intents[i] = intent
+            self._dist_fields[i] = df
+            self._nav_init_dist[i] = d0
+            self._nav_prev_phi[i] = 0.0
+            self._is_nav_only[i] = True
+        elif bucket in (4, 5):
             px, py = float(obs["player"][i, 0]), float(obs["player"][i, 1])
             intent, df, d0 = self._sample_waypoint(
                 obs["tiles"][i],
@@ -981,16 +1112,24 @@ class Goal1CerebellumTask(BaseCombatTask):
         for i in np.flatnonzero(m):
             self._init_env_goal(int(i), obs)
 
-    def get_macro_goal(self, obs: Mapping[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
-        """Encode current per-env `Intent`s into `(macro_goal [N, 9], goal_grid [N, 9, 15])`."""
+    def get_macro_goal(
+        self,
+        obs: Mapping[str, np.ndarray],
+        *,
+        goal_dim: int = INTENT_DIM,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Encode current per-env `Intent`s into `(macro_goal [N, goal_dim], goal_grid [N, 9, 15])`."""
         n = len(obs["player"])
         self._ensure_nav_buffers(n)
         player_xy = obs["player"][:, :2]
-        goal_vec = encode_intent_batch_np(self._intents, player_xy)
+        goal_vec = encode_intent_batch_np(self._intents, player_xy, goal_dim=goal_dim)
         if self.goal_grid_mode == "geodesic":
             gg_list: list[np.ndarray] = []
             for i, it in enumerate(self._intents):
-                if it.mode != IntentMode.GOTO_POINT:
+                if it.mode not in (IntentMode.GOTO_POINT, IntentMode.BOMB_POINT):
+                    gg_list.append(np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32))
+                elif it.mode == IntentMode.BOMB_POINT and self._find_live_bomb_xy(obs, i) is not None:
+                    # Clear the pull beacon while a bomb is visibly ticking on screen (matches TwoLayerPolicy).
                     gg_list.append(np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32))
                 else:
                     floating = bool(obs["player"][i, 7] > 0.5)
@@ -1023,7 +1162,7 @@ class Goal1CerebellumTask(BaseCombatTask):
         self._ensure_buffers(n)
         self._ensure_nav_buffers(n)
         assert self._init_hp is not None and self._prev_phi is not None and self._prev_probe_hp is not None
-        assert self._nav_room_dmg is not None and self._last_pushes is not None
+        assert self._nav_room_dmg is not None and self._last_pushes is not None and self._last_dmg_taken is not None
 
         # If a cleared room (prev enemy_hp == 0) transitions into a populated room (enemy_hp > 0) —
         # e.g., crossing an open door in Bucket 4 or revealing a lone Hallucination — re-latch `_init_hp`
@@ -1037,7 +1176,9 @@ class Goal1CerebellumTask(BaseCombatTask):
         if step.reset.any():
             self._nav_room_dmg[step.reset] = 0.0
         active = ~step.reset
-        self._nav_room_dmg[active] += step.events.damage_taken.astype(np.float64)[active]
+        dmg_step = step.events.damage_taken.astype(np.float64)
+        self._last_dmg_taken[:] = np.where(active, dmg_step, 0.0)
+        self._nav_room_dmg[active] += dmg_step[active]
         if "pushes" in step.events:
             self._last_pushes[:] = step.events.pushes.astype(np.float64)
         else:
@@ -1068,6 +1209,8 @@ class Goal1CerebellumTask(BaseCombatTask):
         self._ensure_nav_buffers(n)
         assert self._nav_init_dist is not None and self._nav_prev_phi is not None and self._is_nav_only is not None
         assert self._nav_in_combat is not None and self._nav_room_dmg is not None and self._last_pushes is not None
+        assert self._last_dmg_taken is not None and self._bomb_planted is not None and self._bomb_good_plant is not None
+        assert self._bomb_xy is not None and self._bomb_retreat_prev_phi is not None and self._bomb_dmg_during_fuse is not None
 
         rew = base_rew.astype(np.float32, copy=True)
         was_reset = info["reset"]
@@ -1106,6 +1249,117 @@ class Goal1CerebellumTask(BaseCombatTask):
                 continue
 
             intent = self._intents[i]
+            if intent.mode == IntentMode.BOMB_POINT:
+                prev_px, prev_py = float(prev_obs["player"][i, 0]), float(prev_obs["player"][i, 1])
+                px, py = float(next_obs["player"][i, 0]), float(next_obs["player"][i, 1])
+                fresh = bool(next_obs["player"][i, 4] > 0.5)
+                jumped = abs(px - prev_px) > 350.0 or abs(py - prev_py) > 250.0
+                if fresh or jumped:
+                    rew[i] -= self.wrong_door_penalty
+                    self._bomb_planted[i] = False
+                    self._bomb_good_plant[i] = False
+                    if enemies_now > 0:
+                        self._intents[i] = Intent.combat(label="clear_new_room")
+                        self._dist_fields[i] = None
+                        self._nav_prev_phi[i] = 0.0
+                        if self._is_nav_only[i]:
+                            self._nav_in_combat[i] = True
+                            self._nav_room_dmg[i] = 0.0
+                    else:
+                        pushes_left = int(round(float(next_obs["player"][i, 13])))
+                        if pushes_left > 0:
+                            nxt_it, df, d0 = self._sample_bomb_target(next_obs["tiles"][i], next_obs["doors"][i], px, py)
+                            self._intents[i] = nxt_it
+                            self._dist_fields[i] = df
+                            self._nav_init_dist[i] = d0
+                            self._nav_prev_phi[i] = 0.0
+                        else:
+                            # Out of bombs after crossing accidentally -> hold with no free waypoint farming
+                            self._intents[i] = Intent.combat(label="out_of_bombs")
+                            self._dist_fields[i] = None
+                            self._nav_prev_phi[i] = 0.0
+                    continue
+
+                live_bomb = self._find_live_bomb_xy(next_obs, i)
+                if not self._bomb_planted[i]:
+                    # Phase 1: approach bomb target via fair geodesic potential
+                    d_now = _nav_distance_px(self._dist_fields[i], px, py, intent.target_x, intent.target_y)
+                    init_d = max(float(self._nav_init_dist[i]), 64.0)
+                    curr_phi = self.nav_potential * (1.0 - min(d_now, init_d) / init_d)
+                    rew[i] += float(gamma * curr_phi - self._nav_prev_phi[i])
+                    self._nav_prev_phi[i] = curr_phi
+
+                    if self._last_pushes[i] > 0.0:
+                        bx, by = live_bomb if live_bomb is not None else (px, py)
+                        d_plant = float(np.hypot(bx - intent.target_x, by - intent.target_y))
+                        is_wall = intent.target_kind == "secret_wall"
+                        good_r = 112.0 if is_wall else 100.0
+                        max_r = 138.0 if is_wall else 122.0
+                        if d_plant <= good_r:
+                            rew[i] += self.bomb_plant_bonus
+                            self._bomb_good_plant[i] = True
+                        elif d_plant <= max_r:
+                            rew[i] += 0.5 * self.bomb_plant_bonus
+                            self._bomb_good_plant[i] = True
+                        else:
+                            rew[i] -= self.bomb_bad_penalty
+                            self._bomb_good_plant[i] = False
+                        self._bomb_planted[i] = True
+                        self._bomb_xy[i, 0] = bx
+                        self._bomb_xy[i, 1] = by
+                        self._bomb_dmg_during_fuse[i] = 0.0
+                        d_ret = float(np.hypot(px - bx, py - by))
+                        self._bomb_retreat_prev_phi[i] = self.bomb_retreat_potential * min(d_ret / 165.0, 1.0)
+                else:
+                    # Phase 2: retreat safely outside 118 px blast radius until fuse finishes
+                    self._bomb_dmg_during_fuse[i] += float(self._last_dmg_taken[i])
+                    if self._last_pushes[i] > 0.0:
+                        rew[i] -= self.bomb_bad_penalty  # strongly penalize double-bombing while one is ticking
+                    if live_bomb is not None:
+                        bx, by = live_bomb
+                        self._bomb_xy[i, 0] = bx
+                        self._bomb_xy[i, 1] = by
+                        # Only pay retreat shaping for a GOOD placement (prevents step-0 dump-and-retreat farming!)
+                        if self._bomb_good_plant[i]:
+                            d_ret = float(np.hypot(px - bx, py - by))
+                            curr_ret = self.bomb_retreat_potential * min(d_ret / 165.0, 1.0)
+                            rew[i] += float(gamma * curr_ret - self._bomb_retreat_prev_phi[i])
+                            self._bomb_retreat_prev_phi[i] = curr_ret
+                    else:
+                        # Bomb just detonated! Pay clean-bomb bonus if well-placed, target hit, and 0 self-damage.
+                        target_ok = bool(self._bomb_good_plant[i])
+                        if intent.target_kind == "rock":
+                            tc = int(np.clip(intent.target_x // TILE_PX, 0, GRID_COLS - 1))
+                            tr = int(np.clip(intent.target_y // TILE_PX, 0, GRID_ROWS - 1))
+                            target_ok = target_ok and (int(next_obs["tiles"][i, tr, tc]) == 0)
+                        clean = target_ok and self._bomb_dmg_during_fuse[i] <= 0.0
+                        if clean:
+                            rew[i] += self.bomb_clean_bonus
+                        self._bomb_planted[i] = False
+                        self._bomb_good_plant[i] = False
+                        self._bomb_retreat_prev_phi[i] = 0.0
+                        self._bomb_dmg_during_fuse[i] = 0.0
+
+                        pushes_left = int(round(float(next_obs["player"][i, 13])))
+                        if pushes_left > 0:
+                            nxt_it, df, d0 = self._sample_bomb_target(next_obs["tiles"][i], next_obs["doors"][i], px, py)
+                            self._intents[i] = nxt_it
+                            self._dist_fields[i] = df
+                            self._nav_init_dist[i] = d0
+                            self._nav_prev_phi[i] = 0.0
+                        elif clean:
+                            # Only unlock a follow-up GOTO_POINT exit/waypoint after a CLEAN bomb (no dump-to-farm!)
+                            nxt_it, df, d0 = self._sample_waypoint(next_obs["tiles"][i], next_obs["doors"][i], px, py, allow_doors=True)
+                            self._intents[i] = nxt_it
+                            self._dist_fields[i] = df
+                            self._nav_init_dist[i] = d0
+                            self._nav_prev_phi[i] = 0.0
+                        else:
+                            self._intents[i] = Intent.combat(label="out_of_bombs")
+                            self._dist_fields[i] = None
+                            self._nav_prev_phi[i] = 0.0
+                continue
+
             if intent.mode != IntentMode.GOTO_POINT:
                 # Gentle standoff shaping in COMBAT: discourage hugging live enemies inside danger_close_px + r
                 if use_standoff and enemies_now > 0 and float(next_obs["player"][i, 6]) < 0.5:
@@ -1215,6 +1469,11 @@ class Goal1CerebellumTask(BaseCombatTask):
         out["boss_waypoint_prob"] = self.boss_waypoint_prob
         out["nav_randomize_state"] = self.nav_randomize_state
         out["goal_grid_mode"] = self.goal_grid_mode
+        out["bomb_wall_prob"] = self.bomb_wall_prob
+        out["bomb_plant_bonus"] = self.bomb_plant_bonus
+        out["bomb_clean_bonus"] = self.bomb_clean_bonus
+        out["bomb_bad_penalty"] = self.bomb_bad_penalty
+        out["bomb_retreat_potential"] = self.bomb_retreat_potential
         return out
 
 

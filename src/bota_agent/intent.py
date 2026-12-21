@@ -52,10 +52,15 @@ class IntentMode(IntEnum):
 
     COMBAT = 0
     GOTO_POINT = 1
+    BOMB_POINT = 2
 
 
 NUM_INTENT_MODES = len(IntentMode)
-# [mode one-hot (2), dx/960, dy/960, dist/960, ux, uy, tx/960, ty/576] = 9 floats
+LEGACY_INTENT_DIM = 9
+# Backwards-compatible layout (10 floats):
+#   [0:2]  is_combat, is_goto
+#   [2:9]  dx/960, dy/960, dist/960, ux, uy, tx/960, ty/576   (shared by GOTO_POINT & BOMB_POINT)
+#   [9]    is_bomb                                            (zero-initialized on warm-start from 9-d ckpts)
 INTENT_DIM = NUM_INTENT_MODES + 7
 
 
@@ -67,8 +72,8 @@ class Intent:
     target_x: float = 0.0
     target_y: float = 0.0
     label: str = ""
-    target_kind: str = ""          # "", "door", "pickup", "pedestal", "trapdoor", "point"
-    door_dir: str | None = None    # "up" | "right" | "down" | "left" when target_kind == "door"
+    target_kind: str = ""          # "", "door", "pickup", "pedestal", "trapdoor", "point", "secret_wall", "rock", "prop"
+    door_dir: str | None = None    # "up" | "right" | "down" | "left" when target_kind in ("door", "secret_wall")
     reason: str = ""
 
     @classmethod
@@ -97,6 +102,41 @@ class Intent:
         )
 
     @classmethod
+    def bomb_point(
+        cls,
+        x: float,
+        y: float,
+        *,
+        label: str = "bomb",
+        target_kind: str = "point",
+        door_dir: str | None = None,
+        reason: str = "",
+    ) -> Intent:
+        return cls(
+            mode=IntentMode.BOMB_POINT,
+            target_x=float(x),
+            target_y=float(y),
+            label=label,
+            target_kind=target_kind,
+            door_dir=door_dir,
+            reason=reason,
+        )
+
+    @classmethod
+    def bomb_secret_wall(cls, direction: str, reason: str = "") -> Intent:
+        if direction not in DOOR_TARGET_XY:
+            raise ValueError(f"unknown door direction {direction!r}")
+        tx, ty = DOOR_TARGET_XY[direction]
+        return cls.bomb_point(
+            tx,
+            ty,
+            label=f"bomb_secret:{direction}",
+            target_kind="secret_wall",
+            door_dir=direction,
+            reason=reason,
+        )
+
+    @classmethod
     def exit_door(cls, direction: str, reason: str = "") -> Intent:
         if direction not in DOOR_TARGET_XY:
             raise ValueError(f"unknown door direction {direction!r}")
@@ -115,7 +155,7 @@ class Intent:
             "mode": self.mode.name,
             "label": self.label,
         }
-        if self.mode == IntentMode.GOTO_POINT:
+        if self.mode in (IntentMode.GOTO_POINT, IntentMode.BOMB_POINT):
             out["target"] = [round(self.target_x, 1), round(self.target_y, 1)]
         if self.target_kind:
             out["target_kind"] = self.target_kind
@@ -143,38 +183,61 @@ class Intent:
         )
 
 
-def encode_intent_np(intent: Intent, player_xy: tuple[float, float] | np.ndarray) -> np.ndarray:
-    """Encode a single `Intent` + current player `(px, py)` into an isotropic `(INTENT_DIM,)` float32 vector.
+def encode_intent_np(
+    intent: Intent,
+    player_xy: tuple[float, float] | np.ndarray,
+    *,
+    goal_dim: int = INTENT_DIM,
+) -> np.ndarray:
+    """Encode a single `Intent` + current player `(px, py)` into an isotropic `(goal_dim,)` float32 vector.
 
-    Layout (`INTENT_DIM = 9`):
-      `[is_combat, is_goto, dx/960, dy/960, dist/960, ux, uy, tx/960, ty/576]`
-    Target features are exact zeros whenever `mode == IntentMode.COMBAT`.
+    Layout (`INTENT_DIM = 10`, backwards-compatible with `LEGACY_INTENT_DIM = 9`):
+      `[is_combat, is_goto, dx/960, dy/960, dist/960, ux, uy, tx/960, ty/576, is_bomb]`
+    Target features `[2:9]` are exact zeros in `COMBAT` and populated for both `GOTO_POINT` and `BOMB_POINT`.
     """
-    vec = np.zeros(INTENT_DIM, dtype=np.float32)
-    vec[int(intent.mode)] = 1.0
-    if intent.mode == IntentMode.GOTO_POINT:
-        px = float(player_xy[0])
-        py = float(player_xy[1])
-        dx_px = intent.target_x - px
-        dy_px = intent.target_y - py
-        dist_px = float(np.hypot(dx_px, dy_px))
-        inv = 1.0 / max(dist_px, 1e-3)
-        vec[NUM_INTENT_MODES + 0] = dx_px / ISO_PX_SCALE
-        vec[NUM_INTENT_MODES + 1] = dy_px / ISO_PX_SCALE
-        vec[NUM_INTENT_MODES + 2] = dist_px / ISO_PX_SCALE
-        vec[NUM_INTENT_MODES + 3] = dx_px * inv if dist_px > 1e-3 else 0.0
-        vec[NUM_INTENT_MODES + 4] = dy_px * inv if dist_px > 1e-3 else 0.0
-        vec[NUM_INTENT_MODES + 5] = intent.target_x / ROOM_W
-        vec[NUM_INTENT_MODES + 6] = intent.target_y / ROOM_H
+    dim = int(goal_dim)
+    if dim not in (LEGACY_INTENT_DIM, INTENT_DIM):
+        raise ValueError(f"unsupported goal_dim={dim}; expected {LEGACY_INTENT_DIM} or {INTENT_DIM}")
+    vec = np.zeros(dim, dtype=np.float32)
+    if intent.mode == IntentMode.COMBAT:
+        vec[0] = 1.0
+        return vec
+
+    # Both GOTO_POINT and BOMB_POINT set vec[1] = 1.0 (spatial navigation) so BOMB_POINT inherits
+    # obstacle-avoiding approach behavior at step 0 on warm-start from 9-d checkpoints, while
+    # vec[9] = 1.0 uniquely distinguishes BOMB_POINT from GOTO_POINT.
+    vec[1] = 1.0
+    if intent.mode == IntentMode.BOMB_POINT and dim >= INTENT_DIM:
+        vec[9] = 1.0
+
+    px = float(player_xy[0])
+    py = float(player_xy[1])
+    dx_px = intent.target_x - px
+    dy_px = intent.target_y - py
+    dist_px = float(np.hypot(dx_px, dy_px))
+    inv = 1.0 / max(dist_px, 1e-3)
+    vec[2] = dx_px / ISO_PX_SCALE
+    vec[3] = dy_px / ISO_PX_SCALE
+    vec[4] = dist_px / ISO_PX_SCALE
+    vec[5] = dx_px * inv if dist_px > 1e-3 else 0.0
+    vec[6] = dy_px * inv if dist_px > 1e-3 else 0.0
+    vec[7] = intent.target_x / ROOM_W
+    vec[8] = intent.target_y / ROOM_H
     return vec
 
 
-def encode_intent_batch_np(intents: Sequence[Intent], player_xy: np.ndarray) -> np.ndarray:
-    """Vectorized batch encoding `(B,)` intents + `(B, 2)` player positions -> `(B, INTENT_DIM)` float32."""
+def encode_intent_batch_np(
+    intents: Sequence[Intent],
+    player_xy: np.ndarray,
+    *,
+    goal_dim: int = INTENT_DIM,
+) -> np.ndarray:
+    """Vectorized batch encoding `(B,)` intents + `(B, 2)` player positions -> `(B, goal_dim)` float32."""
     n = len(intents)
-    out = np.zeros((n, INTENT_DIM), dtype=np.float32)
+    dim = int(goal_dim)
+    out = np.zeros((n, dim), dtype=np.float32)
     for i, intent in enumerate(intents):
-        out[i] = encode_intent_np(intent, player_xy[i])
+        out[i] = encode_intent_np(intent, player_xy[i], goal_dim=dim)
     return out
 
 
@@ -223,9 +286,9 @@ def shortest_path_field(
 
 
 def encode_intent_grid_np(intent: Intent) -> np.ndarray:
-    """Encode a `GOTO_POINT` target as a one-hot `(9, 15)` float32 tile-grid channel (all zeros in `COMBAT`)."""
+    """Encode a `GOTO_POINT` or `BOMB_POINT` target as a one-hot `(9, 15)` float32 tile-grid channel (all zeros in `COMBAT`)."""
     grid = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32)
-    if intent.mode == IntentMode.GOTO_POINT:
+    if intent.mode in (IntentMode.GOTO_POINT, IntentMode.BOMB_POINT):
         col = int(np.clip(intent.target_x // TILE_PX, 0, GRID_COLS - 1))
         row = int(np.clip(intent.target_y // TILE_PX, 0, GRID_ROWS - 1))
         grid[row, col] = 1.0
@@ -241,13 +304,13 @@ def encode_geodesic_grid_np(
     decay: float = 8.0,
     dist_field: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Encode a `GOTO_POINT` target as a smooth fair geodesic potential field `exp(-d / decay)` in `(9, 15)`.
+    """Encode a `GOTO_POINT` or `BOMB_POINT` target as a smooth fair geodesic potential field `exp(-d / decay)` in `(9, 15)`.
 
     Target tile = `1.0`, reachable tiles decay monotonically with shortest-path distance around rocks/pits/spikes,
-    impassable/unreachable tiles = `0.0`, and `COMBAT` mode = all zeros. A `3x3` conv at `(px, py)` directly
-    reads the local steepest-ascent direction along the shortest path around arbitrary room obstacles.
+    impassable/unreachable tiles = `0.0`, and `COMBAT` mode = all zeros. Works seamlessly for outer-wall secret
+    cracks and rocks/props because `shortest_path_field` seeds the target tile at distance `0.0`.
     """
-    if intent.mode != IntentMode.GOTO_POINT:
+    if intent.mode not in (IntentMode.GOTO_POINT, IntentMode.BOMB_POINT):
         return np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32)
     if dist_field is None:
         col = int(np.clip(intent.target_x // TILE_PX, 0, GRID_COLS - 1))

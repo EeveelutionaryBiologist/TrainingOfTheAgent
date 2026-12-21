@@ -1,0 +1,88 @@
+# Goal 1 Stage 6 — `BOMB_POINT` Skill Training (`Cerebellum v6`, `goal_dim: 9 -> 10`).
+# Warm-starts from `checkpoints/goal1_v4_obs_v5.pt` (80.6% 500-seed Floor-1, 100% stakeholder, 98.5% monolith)
+# using exact zero-init expansion of `self_enc.net.0.weight` (114 -> 115, column 9 = `is_bomb`).
+# Adds Bucket 6 (cleared-room wall-crack & rock/prop bomb-and-retreat training) while keeping strong rehearsal
+# across all Floor-1 combat, boss, and geodesic navigation buckets.
+#
+# Run from TrainingOfTheAgent/:
+#   uv run bota-agent train --config configs/goal1_bomb_point_v1.yaml
+
+name: goal1_bomb_point_v3
+task: goal1_cerebellum
+init: checkpoints/goal1_v4_obs_v5.pt
+seed: 6
+
+task_kwargs:
+  # [room+hallucination, monolith, stakeholder, stakeholder_scaffold, cleared_nav, contested_nav, bomb_point]
+  weights: [0.22, 0.16, 0.10, 0.02, 0.22, 0.10, 0.18]
+  boss_scaffold_dps: true
+  randomize_door: true
+  nav_potential: 2.5
+  waypoint_bonus: 2.0
+  door_exit_bonus: 3.5
+  door_prob: 0.65
+  nav_push_penalty: 1.5
+  low_hp_prob: 0.55
+  active_item_prob: 0.30
+  passive_item_prob: 0.20
+  danger_close_px: 88.0
+  danger_close_penalty: 0.015
+  maze_nav_prob: 0.60
+  boss_waypoint_prob: 0.45
+  nav_randomize_state: true
+  goal_grid_mode: geodesic
+  bomb_wall_prob: 0.55
+  bomb_plant_bonus: 3.0
+  bomb_clean_bonus: 3.5
+  bomb_bad_penalty: 2.5
+  bomb_retreat_potential: 1.5
+  bomb_max_play_frames: 1200
+
+model:
+  core: gru
+  goal_dim: 10
+  use_goal_grid: true
+  goal_grid_mode: geodesic
+  room_clock: true
+  reset_hidden_on_room: true
+
+reward:
+  version: 5
+  gamma: 0.996
+  hp_potential: 1.0
+  boss_hp_potential: 4.0
+  clear_bonus: 3.0
+  clean_hp_bonus: 2.4
+  hitless_bonus: 1.2
+  damage_taken_penalty: 1.1
+  denied_penalty: 0.015
+  death_penalty: 4.0
+  timeout_penalty: 3.0
+
+ppo:
+  envs: 112
+  workers: 14
+  frame_skip: 4
+  total_decisions: 1500000
+  rollout_steps: 128
+  seq_len: 32
+  epochs: 4
+  minibatches: 8
+  gamma: 0.996
+  gae_lambda: 0.95
+  lr: 1.0e-4
+  lr_end: 2.0e-5
+  ent_coef: 0.006
+  ent_coef_end: 0.002
+  reset_push_head_bias: -2.8
+  save_every: 35
+  eval_every: 35
+  eval_episodes: 60
+  eval_final_episodes: 200
+  eval_record: 10
+  eval_suites:
+    - full_run_floor1
+    - boss_stakeholder
+    - boss_monolith
+    - mixed_room
+    - ranged_enemies

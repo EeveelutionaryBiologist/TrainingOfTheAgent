@@ -1298,6 +1298,40 @@ Zero-shot `floor2_unseen` carryover (`n = 60`, `runs/eval/goal1_v4_carryover/`):
    - **Per-seed union of `BFS v4` and `gemma4:26b v4` is `30/30 (100.0%)`!**
 3. **Step 5 (fallback A* reflex) is NOT needed right now:** With timeouts down to `3.3–8.4%` (`1–2` seeds out of `30`), the pure-RL geodesic `Cerebellum` + fair `Hippocampus`/`Cortex` architecture is clean, fast, and ready to scale straight to **Floor 2+ (`obs_v6`)**, **tactical combat stances**, or **async `Cortex`**!
 
+---
+
+## Entry 20 — 2026-12-21 (`branch: bomb-point`): `BOMB_POINT` Mode Validated End-to-End (`goal1_v5_bomb_obs_v5.pt`) — Secret-Room Demolition + Zero Combat Regression!
+
+### 1. Architecture & Fair Plumbing (`obs_v5`, zero JS harness changes needed)
+
+Expanded the Control ↔ Progression interface to 3 modes (`COMBAT`, `GOTO_POINT`, **`BOMB_POINT`**) with 100% backwards compatibility for all 9-d checkpoints:
+- **`Intent` (`intent.py`):** Appended `is_bomb` at column `9` (`INTENT_DIM = 10`, `LEGACY_INTENT_DIM = 9`), setting `[is_combat=0, is_spatial=1, dx..ty, is_bomb=1]` so `BOMB_POINT` inherits mastered geodesic obstacle navigation at step 0 on zero-init warm-start (`self_enc.net.0.weight: 114 → 115`, `805,531` params). Clears the geodesic `goal_grid` pull beacon strictly from fair `obs["shots"]` whenever a bomb is visibly ticking on screen so `Cerebellum` retreats cleanly instead of fighting the approach pull.
+- **`Hippocampus` (`hippocampus.py`):** Renders cracked secret walls as `S` in `room_ascii`, tracks live `bomb` entities from `obs["shots"]` (pausing stall timer during the 1.5 s retreat fuse), and fires `WakeTrigger.INTENT_COMPLETED` when the secret door blows open, target rock/prop breaks to floor, planted bomb detonates, or player runs out of pushes.
+- **`Cortex v1` & `v2` (`cortex.py`, `llm_cortex.py`):**
+  - `AlgorithmicCortex` automatically bombs visible cracked secret walls in cleared rooms (`bomb_secret_walls=True` for `goal_dim >= 10`, disabled automatically for legacy 9-d checkpoints) and prioritizes entering newly opened unvisited `secret` rooms.
+  - `OllamaCortex` adds `bomb_wall(dir)` and `bomb_tile(col, row)` to the `oneOf` JSON schema with `CRACKED_WALLS_HERE` prompt summaries and fair legality validation (`pushes > 0`, crack/destructible checks).
+- **Tests:** **100/100 Python tests** and **61/61 JS tests** passing (including 9-d→10-d zero-init equivalence, `Hippocampus` live-bomb non-stall & completion, LLM `bomb_wall`/`bomb_tile` validation, and Bucket-6 PPO smoke test).
+
+### 2. Iterative Training Findings (`goal1_bomb_point_v1 → v2 → v3`, 1.5M Decisions Each)
+
+Warm-started from `checkpoints/goal1_v4_obs_v5.pt` (`configs/goal1_bomb_point_v1.yaml`, Bucket 6 = 16–18% wall-crack & rock/prop demolition + safe retreat):
+
+| Iteration | Key Diagnostic Discovery & Fix | Isolated `BOMB_POINT` (stoch, 39 wall / 29 rock) | Floor-1 `u0105` (n=200) |
+|---|---|---|---|
+| **`v1`** | `is_goto=0` caused immediate step-0 bomb dump (`double=39/39`) + follow-up `GOTO_POINT` waypoint farming exploit | Wall: `0.0%` CLEAN (`23.1%` reach, `double=39`) · Rock: `6.9%` CLEAN | `73.5%` win, `25/200` secrets, `38.9%` bomb self-dmg |
+| **`v2`** | Fixed spatial inheritance (`vec[1]=1`), live-bomb `goal_grid` clear, and removed dump-to-farm exploit → retreat fixed (`95.1%` safe live!), **but** exposed pre-existing saturated `head_push` (`p_push = 1.0000`, vanishing gradient `1e-4` even in `v4`!) | Wall: `10.3%` CLEAN (`79.5%` safe, `double=33`) · Rock: `31.0%` CLEAN (`89.7%` safe) | `78.5%` win, `0.155` secrets/ep, **`4.9%`** bomb self-dmg |
+| **`v3`** | Added `reset_push_head_bias: -2.8` on warm-start (unfreezing `head_push` to `p ≈ 0.057`) + `nav_push_penalty: 0.1 → 1.5` (also cured `v4` wasting its starting bomb in cleared rooms!) | **Wall: `66.7%` CLEAN (`100%` plant, `71.8%` reach, `94.9%` safe, `0` double!)** · **Rock: `55.2%` CLEAN (`100%` plant, `69.0%` broke, `82.8%` safe, `0` double!)** | **`80.5%` win, `7.0%` timeout, `6.5%` hitless (13/200), `0.355` secrets/ep (`49/200` eps, `65%` immediate secret entry), `10/10` first recorded seeds!** |
+
+- **Zero combat regression (actually lower chip damage!) at `v3 u0105` (n=200):**
+  - `boss_stakeholder`: **100.0%** (`0.32 dmg`), `boss_monolith`: **98.5%** (`1.40 dmg` vs `1.63` in `v4`), `mixed_room`: **100.0%** (`0.78 dmg` vs `0.93`), `ranged_enemies`: **100.0%** (`0.49 dmg` vs `0.65`).
+- **Checkpoint exported:** **`checkpoints/goal1_v5_bomb_obs_v5.pt`** (`3.26 MB`, `u0105`).
+- **Note:** Because `v3` only trained for 1.5M total decisions (~270k Bucket-6 steps), `p_push` at target is ~0.25–0.45 (fires reliably over 2–4 stochastic steps, not yet `>0.5` for greedy `argmax`). Retaining Bucket 6 (~10–12%) in upcoming Floor-2 training will naturally push `BOMB_POINT` toward `90%+` CLEAN with zero extra Floor-1-only compute.
+
+### 3. Next Direction: Sequential Multi-Floor Progression (Goal 2 → Floor 2 `obs_v6` First!)
+
+- Next milestone: review remaining Floor-2 entities (`merge_conflict`, `zombie_process`, `graphics_glitch`, `rogue_swarm`, Terms of Service room) in `obs_v6`, add Floor-2 locked-door Approval routing + multi-floor evaluation, and train `Cerebellum` floor-by-floor before pushing full sequential multi-floor runs!
+
+
 
 
 

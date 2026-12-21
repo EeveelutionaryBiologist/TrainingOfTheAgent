@@ -14,6 +14,7 @@ from bota_agent import make_policy
 from bota_agent.cortex import TwoLayerPolicy
 from bota_agent.hippocampus import (
     Hippocampus,
+    HippocampusSnapshot,
     RoomMemory,
     WakeTrigger,
     load_item_catalog,
@@ -640,5 +641,59 @@ def test_evaluate_writes_cortex_decisions_jsonl(tmp_path):
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["cortex_decisions"] == str(dec_path)
     assert summary["metrics"]["cortex_calls"] == len(rows)
+
+
+def test_llm_cortex_bomb_wall_and_bomb_tile_validation():
+    """Verify `bomb_wall` and `bomb_tile` JSON parsing, prompt crack summary, and fair legality checks."""
+    snap = _make_sample_snapshot(approvals=0)
+    # Add a visible cracked secret wall on `left` and a rock tile at (5, 3)
+    snap.rooms[(0, 0)].doors["left"] = {"present": False, "kind": "", "locked": False, "closed": False, "crack": True}
+    tiles = [[0] * 15 for _ in range(9)]
+    for c in range(15):
+        tiles[0][c] = 1; tiles[8][c] = 1
+    for r in range(9):
+        tiles[r][0] = 1; tiles[r][14] = 1
+    tiles[3][5] = 2  # rock
+    tiles[3][6] = 3  # indestructible block
+    snap_bomb = HippocampusSnapshot(
+        depth=snap.depth,
+        clock_s=snap.clock_s,
+        decision_idx=snap.decision_idx,
+        current_room=snap.current_room,
+        rooms=snap.rooms,
+        current_enemies_total=0,
+        boss_bar=None,
+        current_pickups=snap.current_pickups,
+        player={**snap.player, "pushes": 2, "hearts_visible": True},
+        active_intent=snap.active_intent,
+        recent_history=snap.recent_history,
+        notes=snap.notes,
+        room_ascii=snap.room_ascii,
+        floor_ascii=snap.floor_ascii,
+        room_tiles=tuple(tuple(r) for r in tiles),
+    )
+
+    prompt = build_user_prompt(snap_bomb, WakeTrigger.ROOM_CLEARED)
+    assert "CRACKED_WALLS_HERE: ['left']" in prompt
+
+    d_wall = parse_cortex_response('{"reason":"open secret room","action":"bomb_wall","dir":"left"}', snap_bomb)
+    assert d_wall.intent.mode == IntentMode.BOMB_POINT and d_wall.intent.door_dir == "left"
+    assert d_wall.intent.target_kind == "secret_wall"
+
+    d_rock = parse_cortex_response('{"reason":"break rock","action":"bomb_tile","col":5,"row":3}', snap_bomb)
+    assert d_rock.intent.mode == IntentMode.BOMB_POINT and d_rock.intent.target_kind == "rock"
+
+    # Rejects uncracked wall, indestructible block, and 0 pushes
+    with pytest.raises(CortexValidationError):
+        parse_cortex_response('{"reason":"no crack","action":"bomb_wall","dir":"right"}', snap_bomb)
+    with pytest.raises(CortexValidationError):
+        parse_cortex_response('{"reason":"indestructible","action":"bomb_tile","col":6,"row":3}', snap_bomb)
+
+    snap_no_bombs = HippocampusSnapshot(
+        **{**snap_bomb.__dict__, "player": {**snap_bomb.player, "pushes": 0}}
+    )
+    with pytest.raises(CortexValidationError):
+        parse_cortex_response('{"reason":"no bombs","action":"bomb_wall","dir":"left"}', snap_no_bombs)
+
 
 

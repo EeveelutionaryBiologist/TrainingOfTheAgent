@@ -45,11 +45,11 @@ _NOTES_SCHEMA_PROP: dict[str, Any] = {
 }
 
 
-def build_response_schema(*, include_notes: bool = True) -> dict[str, Any]:
+def build_response_schema(*, include_notes: bool = True, enable_bomb: bool = True) -> dict[str, Any]:
     """Build a discriminated-union (`oneOf`) JSON Schema for Ollama structured decoding.
 
     Using `oneOf` with exact per-action `required` keys guarantees Ollama's GBNF grammar
-    never omits `dir` on `exit_door`, `index` on `pickup`, or `col`/`row` on `goto_tile`.
+    never omits `dir` on `exit_door`/`bomb_wall`, `index` on `pickup`, or `col`/`row` on `goto_tile`/`bomb_tile`.
     Placing `reason` first gives the model a short micro-CoT before committing to `action`.
     """
     def _variant(action_name: str, extra_props: dict[str, Any], extra_req: list[str]) -> dict[str, Any]:
@@ -67,21 +67,34 @@ def build_response_schema(*, include_notes: bool = True) -> dict[str, Any]:
             "additionalProperties": False,
         }
 
-    return {
-        "oneOf": [
-            _variant("combat", {}, []),
-            _variant("exit_door", {"dir": {"type": "string", "enum": list(DOOR_DIRS)}}, ["dir"]),
-            _variant("pickup", {"index": {"type": "integer", "minimum": 0, "maximum": 15}}, ["index"]),
+    variants = [
+        _variant("combat", {}, []),
+        _variant("exit_door", {"dir": {"type": "string", "enum": list(DOOR_DIRS)}}, ["dir"]),
+        _variant("pickup", {"index": {"type": "integer", "minimum": 0, "maximum": 15}}, ["index"]),
+        _variant(
+            "goto_tile",
+            {
+                "col": {"type": "integer", "minimum": 0, "maximum": GRID_COLS - 1},
+                "row": {"type": "integer", "minimum": 0, "maximum": GRID_ROWS - 1},
+            },
+            ["col", "row"],
+        ),
+    ]
+    if enable_bomb:
+        variants.append(
+            _variant("bomb_wall", {"dir": {"type": "string", "enum": list(DOOR_DIRS)}}, ["dir"])
+        )
+        variants.append(
             _variant(
-                "goto_tile",
+                "bomb_tile",
                 {
-                    "col": {"type": "integer", "minimum": 0, "maximum": GRID_COLS - 1},
-                    "row": {"type": "integer", "minimum": 0, "maximum": GRID_ROWS - 1},
+                    "col": {"type": "integer", "minimum": 1, "maximum": GRID_COLS - 2},
+                    "row": {"type": "integer", "minimum": 1, "maximum": GRID_ROWS - 2},
                 },
                 ["col", "row"],
-            ),
-        ]
-    }
+            )
+        )
+    return {"oneOf": variants}
 
 
 # Default grounded JSON schema passed to Ollama's `format` parameter.
@@ -98,6 +111,8 @@ DEFAULT_SYSTEM_PROMPT = (
     '- {"reason": "...", "action": "exit_door", "dir": "up|right|down|left"} -> Walk through a passable door listed in DOORS_HERE.\n'
     '- {"reason": "...", "action": "pickup", "index": 0} -> Collect/enter a COLLECTIBLE item/pedestal/trapdoor in PICKUPS_HERE.\n'
     '- {"reason": "...", "action": "goto_tile", "col": 0..14, "row": 0..8} -> Move to an open walkable `.` tile on ROOM_MAP.\n'
+    '- {"reason": "...", "action": "bomb_wall", "dir": "up|right|down|left"} -> Place a Force Push bomb at a CRACKED secret wall listed in CRACKED_WALLS_HERE (requires player.pushes > 0) and step back safely.\n'
+    '- {"reason": "...", "action": "bomb_tile", "col": 1..13, "row": 1..7} -> Place a Force Push bomb at a rock `R` / prop `p` / cactus `C` tile on ROOM_MAP (requires player.pushes > 0) and step back safely.\n'
     '- Optional "notes": STRATEGY-ONLY scratchpad (<= 512 chars, persisted across calls; omit to keep unchanged). '
     'Record ONLY high-level build direction or tactical intent (e.g., "going for fire-rate build, skip shop unless '
     'damage item; kite boss at range"). NEVER write factual state (room coords, visited/cleared rooms, HP, credits, '
@@ -117,7 +132,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "surrounded by pits `~` / rocks `R`, ABANDON it immediately and take a passable door instead. Only use `goto_tile` "
     "when a REQUIRED exit door, free pedestal, or trapdoor is blocked by rocks/blocks (`R`/`B`) — and choose an open `.` "
     "corridor gap/corner tile AROUND the obstacle (e.g. row 1 or row 7 around a central rock wall, NOT on the far side "
-    "directly behind the wall and NOT your current tile)."
+    "directly behind the wall and NOT your current tile).\n"
+    "6. SECRET WALLS: In a cleared room, if CRACKED_WALLS_HERE lists a cracked wall and player.pushes >= 1, use "
+    "`bomb_wall` to open the secret room (free Secret-pool item or credits + bomb refund), then enter it!"
 )
 
 
@@ -155,6 +172,7 @@ class OllamaConfig:
     room_map_mode: str = "on_stall"     # "always" | "on_stall" | "never"
     include_floor_map: bool = True
     include_notes: bool = True
+    enable_bomb: bool = True
     history_turns: int = 0              # 0 = stateless snapshot-per-call; >0 = rolling multi-turn chat window
     keep_alive: str | None = "10m"
     system_prompt: str | None = None
@@ -182,6 +200,7 @@ class OllamaConfig:
             "room_map_mode": self.room_map_mode,
             "include_floor_map": self.include_floor_map,
             "include_notes": self.include_notes,
+            "enable_bomb": self.enable_bomb,
             "history_turns": self.history_turns,
             "keep_alive": self.keep_alive,
         }
@@ -440,6 +459,17 @@ def _summarize_doors(snapshot: HippocampusSnapshot) -> str:
     return "\n".join(items) if items else "  (none)"
 
 
+def _cracked_walls(snapshot: HippocampusSnapshot) -> list[str]:
+    rm = snapshot.rooms.get(snapshot.current_room)
+    if rm is None:
+        return []
+    return [
+        d_name
+        for d_name in DOOR_DIRS
+        if (info := rm.doors.get(d_name)) and not info.get("present") and info.get("crack")
+    ]
+
+
 def _summarize_pickups(snapshot: HippocampusSnapshot) -> str:
     if not snapshot.current_pickups:
         return "  (none)"
@@ -489,6 +519,10 @@ def build_user_prompt(
         f"DOORS_HERE:\n{_summarize_doors(snapshot)}",
         f"PICKUPS_HERE:\n{_summarize_pickups(snapshot)}",
     ]
+    cracks = _cracked_walls(snapshot)
+    if cracks:
+        pushes = int(snapshot.player.get("pushes", 0) or 0)
+        parts.append(f"CRACKED_WALLS_HERE: {cracks} (player.pushes={pushes})")
     if include_floor_map and snapshot.floor_ascii:
         parts.append(f"FLOOR_MAP ({FLOOR_ASCII_LEGEND}):\n{snapshot.floor_ascii}")
 
@@ -653,8 +687,58 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
             notes=notes,
         )
 
+    if action == "bomb_wall":
+        d_name = str(obj.get("dir", "")).strip().lower()
+        if d_name not in DOOR_DIRS:
+            raise CortexValidationError(f"`bomb_wall` requires `dir` in {list(DOOR_DIRS)}, got {d_name!r}")
+        hearts_vis = bool(snapshot.player.get("hearts_visible", True))
+        pushes = int(snapshot.player.get("pushes", 0) or 0)
+        if hearts_vis and pushes <= 0:
+            raise CortexValidationError("`bomb_wall` requires player.pushes >= 1 (have 0 pushes)")
+        cracks = _cracked_walls(snapshot)
+        if d_name not in cracks:
+            raise CortexValidationError(
+                f"no cracked secret wall on {d_name!r} in room {list(snapshot.current_room)}; cracked walls: {cracks}"
+            )
+        return CortexDecision(Intent.bomb_secret_wall(d_name, reason=reason or f"bomb secret {d_name}"), notes=notes)
+
+    if action == "bomb_tile":
+        raw_col = obj.get("col", None)
+        raw_row = obj.get("row", None)
+        if isinstance(raw_col, bool) or isinstance(raw_row, bool) or not isinstance(raw_col, (int, float)) or not isinstance(raw_row, (int, float)):
+            raise CortexValidationError(f"`bomb_tile` requires integer `col` and `row`, got col={raw_col!r}, row={raw_row!r}")
+        hearts_vis = bool(snapshot.player.get("hearts_visible", True))
+        pushes = int(snapshot.player.get("pushes", 0) or 0)
+        if hearts_vis and pushes <= 0:
+            raise CortexValidationError("`bomb_tile` requires player.pushes >= 1 (have 0 pushes)")
+        col, row = int(raw_col), int(raw_row)
+        if not (1 <= col <= GRID_COLS - 2 and 1 <= row <= GRID_ROWS - 2):
+            raise CortexValidationError(
+                f"`bomb_tile` ({col}, {row}) must be an interior tile [1..{GRID_COLS - 2}] x [1..{GRID_ROWS - 2}]"
+            )
+        t_kind = "point"
+        if snapshot.room_tiles and row < len(snapshot.room_tiles) and col < len(snapshot.room_tiles[row]):
+            t_cls = int(snapshot.room_tiles[row][col])
+            if t_cls in (1, 3, 4):  # wall, indestructible block, pit
+                raise CortexValidationError(
+                    f"`bomb_tile` ({col}, {row}) is indestructible/pit (tile class {t_cls}); pick rock/prop/cactus or floor"
+                )
+            if t_cls == 2:
+                t_kind = "rock"
+            elif t_cls == 7:
+                t_kind = "prop"
+            elif t_cls == 8:
+                t_kind = "cactus"
+        tx, ty = tile_to_px(col, row)
+        return CortexDecision(
+            Intent.bomb_point(
+                tx, ty, label=f"bomb_tile:{col},{row}", target_kind=t_kind, reason=reason or f"bomb {col},{row}"
+            ),
+            notes=notes,
+        )
+
     raise CortexValidationError(
-        f"unknown `action` {action!r}; must be one of ['combat', 'exit_door', 'pickup', 'goto_tile', 'goto_xy']"
+        f"unknown `action` {action!r}; must be one of ['combat', 'exit_door', 'pickup', 'goto_tile', 'goto_xy', 'bomb_wall', 'bomb_tile']"
     )
 
 
@@ -731,7 +815,10 @@ class OllamaCortex:
 
     def plan(self, snapshot: HippocampusSnapshot, trigger: WakeTrigger) -> CortexDecision:
         system_prompt = self.config.system_prompt or DEFAULT_SYSTEM_PROMPT
-        schema = build_response_schema(include_notes=self.config.include_notes)
+        schema = build_response_schema(
+            include_notes=self.config.include_notes,
+            enable_bomb=self.config.enable_bomb,
+        )
         user_prompt = build_user_prompt(
             snapshot,
             trigger,

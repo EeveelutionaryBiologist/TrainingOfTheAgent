@@ -26,6 +26,7 @@ from .intent import (
     INTENT_DIM,
     Intent,
     IntentMode,
+    LEGACY_INTENT_DIM,
     TILE_PX,
     encode_geodesic_grid_np,
     encode_intent_batch_np,
@@ -92,9 +93,13 @@ class AlgorithmicCortex:
         *,
         seek_treasure_first: bool = True,
         shop_credit_threshold: int = 15,
+        bomb_secret_walls: bool = True,
+        min_pushes_for_secret: int = 1,
     ):
         self.seek_treasure_first = bool(seek_treasure_first)
         self.shop_credit_threshold = int(shop_credit_threshold)
+        self.bomb_secret_walls = bool(bomb_secret_walls)
+        self.min_pushes_for_secret = max(1, int(min_pushes_for_secret))
         self._depth: int = 1
         self._skipped_targets: set[tuple[tuple[int, int], str]] = set()
         self._stalled_doors: set[tuple[tuple[int, int], str]] = set()
@@ -246,7 +251,7 @@ class AlgorithmicCortex:
         if trigger == WakeTrigger.STALLED:
             if snapshot.active_intent is not None:
                 ai = snapshot.active_intent
-                if ai.target_kind in ("pickup", "pedestal"):
+                if ai.target_kind in ("pickup", "pedestal", "secret_wall", "rock", "prop", "cactus"):
                     self._skipped_targets.add((snapshot.current_room, ai.label))
                 elif ai.target_kind == "door" and ai.door_dir:
                     self._stalled_doors.add((snapshot.current_room, ai.door_dir))
@@ -281,9 +286,27 @@ class AlgorithmicCortex:
         if pickup_intent is not None:
             return CortexDecision(pickup_intent)
 
+        # 4b. Bomb any visible cracked secret wall in this cleared room when we have Force Pushes
+        if self.bomb_secret_walls and int(snapshot.player.get("pushes", 0)) >= self.min_pushes_for_secret:
+            cur_rm = snapshot.rooms.get(snapshot.current_room)
+            if cur_rm is not None:
+                for d_name in DOOR_DIRS:
+                    d_info = cur_rm.doors.get(d_name)
+                    if d_info and not d_info.get("present") and d_info.get("crack"):
+                        lbl = f"bomb_secret:{d_name}"
+                        if (snapshot.current_room, lbl) not in self._skipped_targets:
+                            return CortexDecision(
+                                Intent.bomb_secret_wall(d_name, reason=f"open secret wall {d_name}")
+                            )
+
         # 5. Navigate persistent floor graph via BFS
         treasure_visited = any(rm.icon == "treasure" and rm.state in ("visited", "current") for rm in snapshot.rooms.values())
         credits = int(snapshot.player.get("credits", 0))
+
+        # Priority 5a-secret: immediately enter a freshly opened unvisited Secret Room
+        step = self._bfs_first_step(snapshot, lambda _c, rm: rm.icon == "secret" and rm.state == "seen")
+        if step is not None:
+            return CortexDecision(Intent.exit_door(step[0], reason=f"enter secret room at {step[1]}"))
 
         # Priority 5a: unvisited Treasure Room (free item before boss)
         if self.seek_treasure_first and not treasure_visited:
@@ -482,18 +505,23 @@ class TwoLayerPolicy(Policy):
         macro_goal: torch.Tensor | None = None
         goal_grid: torch.Tensor | None = None
         if cfg.goal_dim > 0:
-            if cfg.goal_dim != INTENT_DIM:
+            if cfg.goal_dim not in (LEGACY_INTENT_DIM, INTENT_DIM):
                 raise ValueError(
-                    f"Cerebellum goal_dim={cfg.goal_dim} does not match INTENT_DIM={INTENT_DIM}"
+                    f"Cerebellum goal_dim={cfg.goal_dim} does not match supported dims ({LEGACY_INTENT_DIM}, {INTENT_DIM})"
                 )
             player_xy = np.stack([obs["player"][:, P_X], obs["player"][:, P_Y]], axis=-1)
-            goal_np = encode_intent_batch_np(state.intents, player_xy)
+            goal_np = encode_intent_batch_np(state.intents, player_xy, goal_dim=cfg.goal_dim)
             macro_goal = torch.from_numpy(goal_np).to(self.device, non_blocking=True)
         if cfg.use_goal_grid:
             if cfg.goal_grid_mode == "geodesic":
                 gg_list: list[np.ndarray] = []
                 for i, it in enumerate(state.intents):
-                    if it.mode != IntentMode.GOTO_POINT:
+                    if it.mode not in (IntentMode.GOTO_POINT, IntentMode.BOMB_POINT):
+                        gg_list.append(np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32))
+                        continue
+                    # During BOMB_POINT, once a bomb is visibly ticking on screen, clear the pull beacon so
+                    # Cerebellum retreats cleanly outside the blast radius instead of walking back onto the bomb.
+                    if it.mode == IntentMode.BOMB_POINT and state.hippocampi[i].bomb_live:
                         gg_list.append(np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32))
                         continue
                     floating = bool(obs["player"][i, P_FLOAT] > 0.5)
@@ -502,7 +530,7 @@ class TwoLayerPolicy(Policy):
                     spike_cost = 8.0 if (hearts_vis and eff_hp <= 2.0) else 4.0
                     tc = int(np.clip(it.target_x // TILE_PX, 0, GRID_COLS - 1))
                     tr = int(np.clip(it.target_y // TILE_PX, 0, GRID_ROWS - 1))
-                    cache_key = (state.hippocampi[i].current_room, tc, tr, floating, spike_cost)
+                    cache_key = (state.hippocampi[i].current_room, int(it.mode), tc, tr, floating, spike_cost)
                     cached = state.goal_grid_cache[i]
                     if cached is not None and cached[0] == cache_key:
                         gg_list.append(cached[1])

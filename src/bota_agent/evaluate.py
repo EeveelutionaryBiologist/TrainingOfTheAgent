@@ -149,7 +149,7 @@ def summarize(results: Sequence[EpisodeResult], suite: Suite) -> dict[str, Any]:
                             "p25": float(np.percentile(all_secs, 25)),
                             "p75": float(np.percentile(all_secs, 75))} if len(all_secs) else None),
         "per_episode_mean": {name: ev(name) for name in ("damage_taken", "damage_dealt", "kills", "boss_kills",
-                                                         "shots", "pushes", "actives", "denied")},
+                                                         "shots", "pushes", "actives", "denied", "secrets")},
         "decisions_mean": float(np.mean([r.decisions for r in results])) if n else 0.0,
     }
 

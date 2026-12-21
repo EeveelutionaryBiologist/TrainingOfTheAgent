@@ -97,6 +97,7 @@ class PPOConfig:
     log_every_updates: int = 1
     progress_bar: bool = True
     init_weights: str | None = None   # weights-only warm start (fresh Adam + LR/ent schedule)
+    reset_push_head_bias: float | None = None  # optional re-init of `head_push` on warm-start (breaks saturated push prior)
     resume: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -210,10 +211,11 @@ def load_two_layer_policy(
     ckpt = load_checkpoint(path, device=dev)
     net = ControlNet(ModelConfig(**ckpt["model_cfg"]))
     net.load_state_dict(ckpt["model_state"])
+    supports_bomb = net.cfg.goal_dim >= INTENT_DIM
     label = f"two_layer:{Path(path).stem}" + (":det" if deterministic else "")
     return TwoLayerPolicy(
         net,
-        AlgorithmicCortex,
+        lambda: AlgorithmicCortex(bomb_secret_walls=supports_bomb),
         device=dev,
         deterministic=deterministic,
         seed=seed,
@@ -280,6 +282,9 @@ def load_llm_two_layer_policy(
     ckpt = load_checkpoint(path, device=dev)
     net = ControlNet(ModelConfig(**ckpt["model_cfg"]))
     net.load_state_dict(ckpt["model_state"])
+    if net.cfg.goal_dim < INTENT_DIM and o_cfg.enable_bomb:
+        from dataclasses import replace
+        o_cfg = replace(o_cfg, enable_bomb=False)
     shared_client = OllamaClient(o_cfg.resolved_base_url())
     model_label = resolved.preset or o_cfg.model
     label = f"ollama:{Path(path).stem}:{model_label}" + (":det" if deterministic else "")
@@ -322,8 +327,14 @@ def _run_periodic_eval(
         for s_name in suites:
             suite = load_suite(s_name, episodes=episodes)
             if suite.scenario.get("kind") == "full_run":
+                supports_bomb = net.cfg.goal_dim >= INTENT_DIM
                 pol: Any = TwoLayerPolicy(
-                    net, AlgorithmicCortex, device=device, deterministic=deterministic, seed=seed, name=f"{label}:2L"
+                    net,
+                    lambda sb=supports_bomb: AlgorithmicCortex(bomb_secret_walls=sb),
+                    device=device,
+                    deterministic=deterministic,
+                    seed=seed,
+                    name=f"{label}:2L",
                 )
             else:
                 pol = TorchPolicy(net, device=device, deterministic=deterministic, seed=seed, name=label)
@@ -423,6 +434,12 @@ def train_ppo(
             expanded = load_state_dict_compat(net, ckpt["model_state"])
             if expanded:
                 print(f"[PPO] Warm-start shape expansion (zero-init): {', '.join(expanded)}", flush=True)
+            if cfg.reset_push_head_bias is not None:
+                nn.init.orthogonal_(net.head_push.weight, gain=0.01)
+                with torch.no_grad():
+                    net.head_push.bias.zero_()
+                    net.head_push.bias[1] = float(cfg.reset_push_head_bias)
+                print(f"[PPO] Re-initialized head_push (bias=[0.0, {cfg.reset_push_head_bias:.2f}])", flush=True)
 
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_tag = cfg.run_name or f"{cfg.task}-{m_cfg.core}-{stamp}"
@@ -479,7 +496,7 @@ def train_ppo(
 
         def _current_goals(cur_obs: dict[str, np.ndarray]) -> tuple[np.ndarray | None, np.ndarray | None]:
             if has_goal_task:
-                gv, gg = train_task.get_macro_goal(cur_obs)  # type: ignore[attr-defined]
+                gv, gg = train_task.get_macro_goal(cur_obs, goal_dim=m_cfg.goal_dim)  # type: ignore[attr-defined]
                 return (gv if use_goal_vec else None), (gg if use_goal_grid else None)
             gv_out: np.ndarray | None = None
             gg_out: np.ndarray | None = None

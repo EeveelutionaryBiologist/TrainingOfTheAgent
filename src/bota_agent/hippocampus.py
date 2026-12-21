@@ -76,7 +76,7 @@ DOOR_TILE_CR: dict[str, tuple[int, int]] = {
 }
 ROOM_ASCII_LEGEND = (
     ".=floor #=wall R=rock B=block ~=pit ^=spikes "
-    "D=open_door L=locked_door X=closed_door p=prop C=cactus "
+    "D=open_door L=locked_door X=closed_door S=cracked_secret_wall p=prop C=cactus "
     "@=player E=enemy T=trapdoor *=pedestal $=pickup"
 )
 FLOOR_ASCII_LEGEND = "@=current B=boss T=treasure $=shop ?=unvisited .=cleared !=uncleared"
@@ -117,11 +117,15 @@ def render_room_ascii(
         for r in range(GRID_ROWS)
     ]
 
-    # Mark visible door states cleanly on outer wall door tiles
+    # Mark visible door states (and cracked secret walls) cleanly on outer wall door tiles
     if doors:
         for d_name, (dc, dr) in DOOR_TILE_CR.items():
             info = doors.get(d_name)
-            if not info or not info.get("present"):
+            if not info:
+                continue
+            if not info.get("present"):
+                if info.get("crack"):
+                    grid[dr][dc] = "S"
                 continue
             if info.get("locked"):
                 grid[dr][dc] = "L"
@@ -440,6 +444,8 @@ class Hippocampus:
         self.arrival_radius = float(arrival_radius)
         self.max_history = int(max_history)
         self.max_notes_chars = int(max_notes_chars)
+        sprites = list(self.vocab.get("sprites", ()))
+        self._bomb_sprite_id: int = (sprites.index("bomb") + 1) if "bomb" in sprites else 0
         self.reset()
 
     def reset(self) -> None:
@@ -468,6 +474,7 @@ class Hippocampus:
         self._best_dist: float = float("inf")
         self._last_progress_decision: int = 0
         self._target_seen_since_plan: bool = False
+        self._bomb_seen_since_plan: bool = False
         self._last_tiles: np.ndarray | None = None
         self._last_enemies: np.ndarray | None = None
         self._last_enemy_mask: np.ndarray | None = None
@@ -475,6 +482,7 @@ class Hippocampus:
         self._recent_rooms: deque[tuple[int, int]] = deque(maxlen=8)
         self._last_entry_door: str | None = None
         self.last_room_entered: bool = False
+        self.bomb_live: bool = False
 
     def _ensure_room(self, coord: tuple[int, int]) -> RoomMemory:
         rm = self.rooms.get(coord)
@@ -719,9 +727,53 @@ class Hippocampus:
             if d_info["kind"] in SPECIAL_DOOR_ICONS and cur.icon != d_info["kind"] and not nb.icon:
                 nb.icon = d_info["kind"]
 
-    def _check_intent_completed(self, px: float, py: float, pickups: list[dict[str, Any]]) -> bool:
+    def _has_live_bomb(self, obs: Mapping[str, np.ndarray]) -> bool:
+        """Return True iff a ticking Force Push bomb is visibly on screen in `obs['shots']`."""
+        if self._bomb_sprite_id <= 0 or "shots" not in obs or "shot_mask" not in obs:
+            return False
+        shots = obs["shots"]
+        mask = obs["shot_mask"]
+        for i in range(len(mask)):
+            if mask[i] and int(round(float(shots[i, 0]))) == self._bomb_sprite_id:
+                return True
+        return False
+
+    def _check_intent_completed(
+        self,
+        px: float,
+        py: float,
+        pickups: list[dict[str, Any]],
+        doors: Mapping[str, Mapping[str, Any]],
+        tiles: np.ndarray | None,
+        pushes: int,
+        hearts_vis: bool,
+        bomb_live: bool,
+    ) -> bool:
         intent = self.active_intent
-        if intent is None or intent.mode != IntentMode.GOTO_POINT:
+        if intent is None:
+            return False
+        if intent.mode == IntentMode.BOMB_POINT:
+            if bomb_live:
+                self._bomb_seen_since_plan = True
+                return False
+            # Secret wall opened (or crack gone)
+            if intent.target_kind == "secret_wall" and intent.door_dir:
+                d_info = doors.get(intent.door_dir)
+                if d_info and (d_info.get("present") or not d_info.get("crack")):
+                    return True
+            # Destructible rock / prop / cactus cleared to floor
+            if intent.target_kind in ("rock", "prop", "cactus") and tiles is not None:
+                tc, tr = px_to_tile(intent.target_x, intent.target_y)
+                if int(tiles[tr, tc]) == 0:
+                    return True
+            # Planted bomb has finished detonating
+            if self._bomb_seen_since_plan:
+                return True
+            # Out of bombs with no live bomb on screen -> wake Cortex immediately instead of stalling 5 s
+            if hearts_vis and pushes <= 0:
+                return True
+            return False
+        if intent.mode != IntentMode.GOTO_POINT:
             return False
         # Door & trapdoor crossings complete via ROOM_ENTERED (or episode end), never prematurely at the edge.
         if intent.target_kind in ("door", "trapdoor"):
@@ -926,6 +978,10 @@ class Hippocampus:
         self._ingest_current_room(doors, pickups, enemies_total, any_combat_closed, room_entered)
 
         # Evaluate wakeup triggers in strict priority order
+        bomb_live = self._has_live_bomb(obs)
+        self.bomb_live = bomb_live
+        cur_tiles = obs["tiles"] if "tiles" in obs else None
+        pushes_now = int(round(float(pl[P_PUSHES])))
         trigger: WakeTrigger | None = None
         if episode_start:
             trigger = WakeTrigger.EPISODE_START
@@ -939,23 +995,31 @@ class Hippocampus:
             self._recent_rooms.clear()
             self._recent_rooms.append(self.current_room)
             trigger = WakeTrigger.ROOM_CLEARED
-        elif self._check_intent_completed(px, py, pickups):
-            if self.active_intent is not None and self.active_intent.target_kind in ("pickup", "pedestal"):
+        elif self._check_intent_completed(px, py, pickups, doors, cur_tiles, pushes_now, hearts_vis, bomb_live):
+            if self.active_intent is not None and self.active_intent.target_kind in (
+                "pickup", "pedestal", "secret_wall", "rock", "prop", "cactus"
+            ):
                 self._recent_rooms.clear()
                 self._recent_rooms.append(self.current_room)
             trigger = WakeTrigger.INTENT_COMPLETED
         elif self._damage_since_cortex >= self.damage_spike_threshold:
             trigger = WakeTrigger.DAMAGE_SPIKE
-        elif self.active_intent is not None and self.active_intent.mode == IntentMode.GOTO_POINT:
-            dist = float(np.hypot(px - self.active_intent.target_x, py - self.active_intent.target_y))
-            if dist < self._best_dist - 16.0:
-                self._best_dist = dist
+        elif self.active_intent is not None and self.active_intent.mode in (
+            IntentMode.GOTO_POINT, IntentMode.BOMB_POINT
+        ):
+            if self.active_intent.mode == IntentMode.BOMB_POINT and bomb_live:
+                # Retreating from a ticking bomb is expected progress, never a stall.
                 self._last_progress_decision = self.decision_idx
-            elif (self.decision_idx - self._last_progress_decision) >= self.stall_decisions:
-                trigger = WakeTrigger.STALLED
-                lbl = self.active_intent.label or self.active_intent.target_kind
-                if lbl:
-                    self._stalled_in_room.append(lbl)
+            else:
+                dist = float(np.hypot(px - self.active_intent.target_x, py - self.active_intent.target_y))
+                if dist < self._best_dist - 16.0:
+                    self._best_dist = dist
+                    self._last_progress_decision = self.decision_idx
+                elif (self.decision_idx - self._last_progress_decision) >= self.stall_decisions:
+                    trigger = WakeTrigger.STALLED
+                    lbl = self.active_intent.label or self.active_intent.target_kind
+                    if lbl:
+                        self._stalled_in_room.append(lbl)
 
         # Close previous decision record if waking up
         if trigger is not None and not episode_start:
@@ -977,7 +1041,8 @@ class Hippocampus:
         self._intent_start_decision = self.decision_idx
         self._last_progress_decision = self.decision_idx
         self._target_seen_since_plan = False
-        if intent.mode == IntentMode.GOTO_POINT and self._prev_xy is not None:
+        self._bomb_seen_since_plan = False
+        if intent.mode in (IntentMode.GOTO_POINT, IntentMode.BOMB_POINT) and self._prev_xy is not None:
             self._best_dist = float(np.hypot(self._prev_xy[0] - intent.target_x, self._prev_xy[1] - intent.target_y))
         else:
             self._best_dist = float("inf")
