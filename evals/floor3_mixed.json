@@ -1,0 +1,7 @@
+{
+  "description": "Floor 3 Forgotten Branches mixed combat suite (cherry_pick pair, stale_branch, detached_head+tag) on 500 fixed seeds under fair obs_v7.",
+  "scenario": "floor3_mixed",
+  "seed_prefix": "EVAL-F3M-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}

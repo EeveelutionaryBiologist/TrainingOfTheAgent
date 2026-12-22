@@ -29,11 +29,11 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const ID = 'v6';
-  const VERSION = 6;
+  const ID = 'v7';
+  const VERSION = 7;
   const FPS = 60;
 
-  // ---- vocabularies (frozen for version 6; index 0 always means "none") -------------------------------------
+  // ---- vocabularies (frozen for version 7; index 0 always means "none") -------------------------------------
   // Entity types are the names of the sprites the game draws, so "type" is what is on screen by construction.
   const SPRITES = [
     'enemy_bug', 'enemy_null_pointer', 'enemy_memory_leak', 'enemy_leaklet',
@@ -50,6 +50,12 @@
     'enemy_merge_conflict', 'enemy_zombie_process', 'enemy_zombie_process_angry',
     'enemy_graphics_glitch', 'enemy_stack_trace',
     'boss_rogue_swarm', 'boss_rogue_agent_a', 'boss_rogue_agent_b', 'boss_rogue_agent_c', 'boss_rogue_agent_d',
+    'enemy_cherry_pick', 'enemy_cherry_pick_angry',
+    'enemy_stale_branch', 'enemy_stale_branch_yellow', 'enemy_stale_branch_brown', 'enemy_stale_branch_bare',
+    'enemy_detached_head', 'enemy_detached_head_lost',
+    'enemy_detached_head_tag', 'enemy_detached_head_tag_glow',
+    'enemy_orphan_commit',
+    'boss_octopus_merge', 'boss_octopus_merge_tip',
   ];
   const TELEGRAPH_KINDS = ['windup', 'ring', 'target'];
   const ITEM_KINDS = ['passive', 'active'];
@@ -93,12 +99,19 @@
     zombie_process: { sprite: 'enemy_zombie_process', altSprites: ['enemy_zombie_process_angry'], behavior: 'revive', customDraw: 'draw' },
     graphics_glitch: { sprite: 'enemy_graphics_glitch', behavior: 'glitch', customDraw: 'drawUnder' },
     stack_trace: { sprite: 'enemy_stack_trace', behavior: 'stack_trace', customDraw: 'draw' },
+    cherry_pick: { sprite: 'enemy_cherry_pick', altSprites: ['enemy_cherry_pick_angry'], behavior: 'cherry', customDraw: 'draw' },
+    stale_branch: { sprite: 'enemy_stale_branch', altSprites: ['enemy_stale_branch_yellow', 'enemy_stale_branch_brown', 'enemy_stale_branch_bare'], behavior: 'stale', customDraw: 'draw' },
+    detached_head: { sprite: 'enemy_detached_head', altSprites: ['enemy_detached_head_lost'], behavior: 'detached_body', customDraw: 'drawUnder' },
+    detached_head_tag: { sprite: 'enemy_detached_head_tag', altSprites: ['enemy_detached_head_tag_glow'], behavior: 'detached_tag', customDraw: 'draw' },
+    orphan_commit: { sprite: 'enemy_orphan_commit', behavior: 'orphan', customDraw: 'draw' },
+    octo_arm: { sprite: 'boss_octopus_merge_tip', behavior: 'octo_arm', customDraw: 'draw' },
   };
   const REVIEWED_BOSSES = {
     monolith: { sprite: 'boss_monolith', phase2Sprite: 'boss_monolith_cracked', behavior: 'monolith' },
     infinite_loop: { sprite: 'boss_infinite_loop', behavior: 'infinite_loop' },
     stakeholder: { sprite: 'boss_stakeholder', phase2Sprite: 'boss_stakeholder_angry', behavior: 'stakeholder' },
     rogue_swarm: { sprite: 'boss_rogue_swarm', memberSprites: ['boss_rogue_agent_a', 'boss_rogue_agent_b', 'boss_rogue_agent_c', 'boss_rogue_agent_d'], behavior: 'rogue_swarm' },
+    octopus_merge: { sprite: 'boss_octopus_merge', behavior: 'octopus_merge' },
   };
 
   // ---- layout -------------------------------------------------------------------------------------------------
@@ -494,6 +507,8 @@
             pickups.push(e);
             continue;
           }
+          // Octopus Merge inner arm segments draw no sprite of their own (only tips draw `boss_octopus_merge_tip`).
+          if (e.id === 'octo_arm' && !(e.state && e.state.tip)) continue;
         }
         if (e.alpha <= 0 && e.noShadow) continue;   // fully transparent and without a shadow: nothing of it is on screen
         enemies.push(e);
@@ -574,22 +589,56 @@
               out[at + E.telegraph_kind] = T_TEL_RING;
               out[at + E.telegraph] = 0.5;
             }
+          } else if (e.id === 'octopus_merge') {
+            // Octopus Merge (boss.js draw): stream tell glow + 2 opposite rays, stream fire glowing hub
+            if (s.stream === 'tell') {
+              const k = Math.max(0, Math.min(1, 1 - Math.max(0, s.streamT) / 0.7));
+              const rayLen = e.r + 4 + 90 + 120 * k;
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = k;
+              out[at + E.tx] = e.x + Math.cos(s.streamAng || 0) * rayLen;
+              out[at + E.ty] = e.y + Math.sin(s.streamAng || 0) * rayLen;
+            } else if (s.stream === 'fire') {
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = 1;
+            }
           }
         } else {
           const eview = ENEMY_VIEW.get(e.id);
-          out[at + E.type] = (e.spriteName && eview.allowedSprites.has(e.spriteName)) ? SPRITE_INDEX.get(e.spriteName) : eview.type;
+          let spType = (e.spriteName && eview.allowedSprites.has(e.spriteName)) ? SPRITE_INDEX.get(e.spriteName) : eview.type;
+          if (e.id === 'cherry_pick') {
+            spType = (e.state && e.state.angry > 0) ? SPRITE_INDEX.get('enemy_cherry_pick_angry') : SPRITE_INDEX.get('enemy_cherry_pick');
+          } else if (e.id === 'detached_head_tag') {
+            spType = (e.state && e.state.warn) ? SPRITE_INDEX.get('enemy_detached_head_tag_glow') : SPRITE_INDEX.get('enemy_detached_head_tag');
+          }
+          out[at + E.type] = spType;
           out[at + E.scale] = e.scale * (e.sizeMult || 1);
           const appear = e.spawnDelay > 0 ? 1 - e.spawnDelay / 0.5 : 1;      // fades in while it wakes up
           let alpha = e.alpha * Math.max(0, Math.min(1, 0.3 + 0.7 * appear));
-          if (e.id === 'loop_segment') {
-            if (e.intangible) alpha *= 0.6;                                  // boss.js L1173
-            out[at + E.frozen] = 0;                                          // boss.js L1174 (noFrost: true)
+          if (e.id === 'loop_segment' || e.id === 'octo_arm') {
+            if (e.intangible) alpha *= 0.6;                                  // boss.js L1173 / L2316
+            out[at + E.frozen] = 0;                                          // noFrost: true
           } else if (e.id === 'zombie_process' && e.state && e.state.down > 0) {
             alpha *= 0.7;                                                    // enemy.js L866: lying down at alpha 0.7
+          } else if (e.id === 'orphan_commit' && e.state) {
+            const fadeAt = (e.params && e.params.fadeAt) || 3;
+            if (e.state.life < fadeAt) {
+              const k = Math.max(0, e.state.life / fadeAt);
+              alpha *= (0.35 + 0.65 * k) * (Math.floor(e.t * 8) % 2 ? 1 : 0.55);
+            }
           }
           out[at + E.alpha] = alpha;
           const isZombieDown = e.id === 'zombie_process' && e.state && e.state.down > 0;
-          out[at + E.flip] = (!isZombieDown && !e.def.noFlip && e.vx < -5) ? 1 : 0;   // the sprite is mirrored
+          if (e.id === 'detached_head_tag') {
+            out[at + E.flip] = p.x < e.x ? 1 : 0;                           // arrow always points toward player
+          } else if (e.id === 'cherry_pick' || e.id === 'octo_arm') {
+            out[at + E.flip] = 0;                                           // flipX: false in draw
+          } else {
+            out[at + E.flip] = (!isZombieDown && !e.def.noFlip && e.vx < -5) ? 1 : 0;   // the sprite is mirrored
+          }
+          if (e.id === 'cherry_pick' && e.state) {
+            out[at + E.z] = e.state.h || 0;                                 // hop height above shadow
+          }
           if (showHp && !e.noHpBar && !e.proxy) {                            // Code Review item: drawHpBar (never bosses)
             out[at + E.hp_shown] = 1;
             out[at + E.hp_ratio] = Math.max(0, e.hp / e.maxHp);
@@ -651,6 +700,44 @@
               out[at + E.telegraph] = 1;
               out[at + E.tx] = e.x + c * dist;
               out[at + E.ty] = e.y + sn * dist;
+            }
+          } else if (e.id === 'cherry_pick' && e.state && e.state.mode === 'puff') {
+            // Cherry-Pick (enemy.js draw): coral puff glow before spitting pit
+            const dur = Math.max(1e-6, (e.params && e.params.puff) || 0.5);
+            out[at + E.telegraph_kind] = T_TEL_WINDUP;
+            out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, e.state.t) / dur));
+          } else if (e.id === 'stale_branch' && e.state && e.state.mode === 'windup') {
+            // Stale Branch (enemy.js draw): coral ground aim ray during bare lunge windup
+            const dur = Math.max(1e-6, (e.params && e.params.windup) || 0.5);
+            const k = Math.max(0, Math.min(1, 1 - Math.max(0, e.state.t) / dur));
+            const rayLen = e.r + 6 + 60 + 110 * k;
+            out[at + E.telegraph_kind] = T_TEL_TARGET;
+            out[at + E.telegraph] = k;
+            out[at + E.tx] = e.x + Math.cos(e.state.ang || 0) * rayLen;
+            out[at + E.ty] = e.y + Math.sin(e.state.ang || 0) * rayLen;
+          } else if (e.id === 'detached_head_tag' && e.state && e.state.warn && !(e.spawnDelay > 0)) {
+            // Detached HEAD tag (enemy.js draw): amber eye glow before aimed shot
+            const dur = Math.max(1e-6, (e.params && e.params.warn) || 0.4);
+            out[at + E.telegraph_kind] = T_TEL_WINDUP;
+            out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, e.state.cd) / dur));
+          } else if (e.id === 'octo_arm' && e.state) {
+            // Octopus Merge arm tip (boss.js draw): slam target ring, sweep arc, or tip amber shot glow
+            const host = e.proxy;
+            const arm = host && host.state && host.state.arms && host.state.arms[e.state.arm];
+            if (arm && arm.mode === 'slamTell') {
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, arm.t) / 0.7));
+              out[at + E.tx] = arm.tx;
+              out[at + E.ty] = arm.ty;
+            } else if (arm && arm.mode === 'sweepTell' && host) {
+              const mid = ((arm.a0 || 0) + (arm.a1 || 0)) * 0.5;
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, arm.t) / 0.75));
+              out[at + E.tx] = host.x + Math.cos(mid) * 280;
+              out[at + E.ty] = host.y + Math.sin(mid) * 280;
+            } else if (e.state.glow > 0) {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, e.state.glow));
             }
           }
         }

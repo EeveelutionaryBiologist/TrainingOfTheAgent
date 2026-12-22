@@ -1,0 +1,16 @@
+{
+  "description": "Floor 3 Forgotten Branches mixed combat room: Cherry-Pick pair, Stale Branch, and Detached HEAD (+ orbiting tag) in a generated layout (fair obs_v7).",
+  "kind": "test_room",
+  "depth": 3,
+  "layout": "generated",
+  "enemies": [
+    "cherry_pick",
+    "cherry_pick",
+    "stale_branch",
+    "detached_head"
+  ],
+  "endOn": [
+    "room_clear"
+  ],
+  "maxPlayFrames": 3600
+}

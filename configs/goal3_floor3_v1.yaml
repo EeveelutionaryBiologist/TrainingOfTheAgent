@@ -1,0 +1,88 @@
+# Goal 3 Stage 1 — Floor 3 (Forgotten Branches) Mastery + Sequential Floor 1 -> 3 (`obs_v7`, `goal_dim = 10`).
+# Warm-starts from `checkpoints/goal2_v2_obs_v6.pt` via exact zero-init expansion of
+# `entity_enc.sprite_emb.weight: (48, 16) -> (61, 16)` (0% step-0 Floor-1/2 regression).
+# Uses a calm entropy schedule (`ent_coef: 0.0035 -> 0.001`, learned from Goal 2 Stage 2) and concentrates
+# 34% on `boss_octopus_merge` + 24% on Floor-3 combat while rehearsing Floor 1, Floor 2 (`infinite_loop` +
+# `rogue_swarm`), geodesic nav, and `BOMB_POINT`.
+#
+# Run from TrainingOfTheAgent/:
+#   uv run bota-agent train --config configs/goal3_floor3_v1.yaml
+
+name: goal3_floor3_v1
+task: goal3_floor3
+init: checkpoints/goal2_v2_obs_v6.pt
+seed: 31
+
+task_kwargs:
+  # [f1_rehearsal, f2_rehearsal, f3_combat, octopus_merge, octopus_scaffold, infinite_loop_extra, nav, bomb_point]
+  weights: [0.10, 0.14, 0.24, 0.26, 0.08, 0.04, 0.08, 0.06]
+  boss_scaffold_dps: true
+  randomize_door: true
+  nav_potential: 2.5
+  waypoint_bonus: 2.0
+  door_exit_bonus: 3.5
+  door_prob: 0.65
+  nav_push_penalty: 1.5
+  low_hp_prob: 0.50
+  active_item_prob: 0.30
+  passive_item_prob: 0.20
+  danger_close_px: 88.0
+  danger_close_penalty: 0.015
+  maze_nav_prob: 0.65
+  boss_waypoint_prob: 0.45
+  nav_randomize_state: true
+  goal_grid_mode: geodesic
+  bomb_wall_prob: 0.55
+  bomb_plant_bonus: 3.0
+  bomb_clean_bonus: 3.5
+  bomb_bad_penalty: 2.5
+  bomb_retreat_potential: 1.5
+  bomb_max_play_frames: 1200
+
+model:
+  core: gru
+  goal_dim: 10
+  use_goal_grid: true
+  goal_grid_mode: geodesic
+  room_clock: true
+  reset_hidden_on_room: true
+
+reward:
+  version: 5
+  gamma: 0.996
+  hp_potential: 1.0
+  boss_hp_potential: 4.0
+  clear_bonus: 3.0
+  clean_hp_bonus: 2.4
+  hitless_bonus: 1.2
+  damage_taken_penalty: 1.1
+  denied_penalty: 0.015
+  death_penalty: 4.0
+  timeout_penalty: 3.0
+
+ppo:
+  envs: 112
+  workers: 14
+  frame_skip: 4
+  total_decisions: 4000000
+  rollout_steps: 128
+  seq_len: 32
+  epochs: 4
+  minibatches: 8
+  gamma: 0.996
+  gae_lambda: 0.95
+  lr: 9.0e-5
+  lr_end: 1.5e-5
+  ent_coef: 0.0035
+  ent_coef_end: 0.001
+  save_every: 70
+  eval_every: 70
+  eval_episodes: 60
+  eval_final_episodes: 200
+  eval_record: 10
+  eval_suites:
+    - boss_octopus_merge
+    - floor3_mixed
+    - boss_infinite_loop
+    - full_run_floor3
+    - full_run_f1_f2

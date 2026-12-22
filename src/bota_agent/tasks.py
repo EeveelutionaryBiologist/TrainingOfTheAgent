@@ -84,6 +84,16 @@ FLOOR2_ENEMY_WEIGHTS = np.asarray(
 )
 FLOOR2_ENEMY_WEIGHTS /= FLOOR2_ENEMY_WEIGHTS.sum()
 
+FLOOR3_ENEMIES = (
+    "cherry_pick", "stale_branch", "detached_head", "merge_conflict",
+    "graphics_glitch", "race_condition", "deprecation_warning", "jira_ticket",
+    "flaky_test", "spaghetti_code", "bug", "null_pointer", "memory_leak",
+)
+FLOOR3_ENEMY_WEIGHTS = np.asarray(
+    [0.18, 0.16, 0.15, 0.11, 0.07, 0.06, 0.06, 0.05, 0.04, 0.04, 0.03, 0.03, 0.02], dtype=np.float64
+)
+FLOOR3_ENEMY_WEIGHTS /= FLOOR3_ENEMY_WEIGHTS.sum()
+
 BOSS_ROOM_POINTS = ((480.0, 224.0), (480.0, 352.0))  # boss pedestal & trapdoor coordinates
 DOORS = ("up", "right", "down", "left")
 
@@ -105,6 +115,7 @@ class RewardConfig:
     death_penalty: float = 4.0            # flat death penalty
     timeout_penalty: float = 0.0          # optional terminal penalty on time_limit (0.0 = truncated bootstrap)
     time_penalty: float = 0.001           # per decision (~-0.9 over a 60 s timeout)
+    boss_time_penalty: float | None = None  # optional per-decision override in boss rooms (breaks long-horizon timeout camping)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -207,12 +218,18 @@ class BaseCombatTask(Task):
             else 0.0
         )
 
+        step_time_pen = (
+            np.where(boss_hp_max > 0.0, float(rc.boss_time_penalty), float(rc.time_penalty))
+            if rc.boss_time_penalty is not None and boss_hp_max is not None
+            else rc.time_penalty
+        )
+
         r = (
             r_shape
             + rc.kill_bonus * step.events.kills.astype(np.float64)
             - rc.damage_taken_penalty * dmg_taken
             - rc.denied_penalty * denied
-            - rc.time_penalty
+            - step_time_pen
             + np.where(wins, rc.clear_bonus + rc.clean_hp_bonus * hp_frac, 0.0)
             + np.where(hitless_wins, rc.hitless_bonus, 0.0)
             - np.where(deaths, rc.death_penalty, 0.0)
@@ -597,6 +614,7 @@ class Goal1CerebellumTask(BaseCombatTask):
         passive_item_prob: float = 0.0,
         danger_close_px: float = 0.0,
         danger_close_penalty: float = 0.0,
+        boss_engage_penalty: float = 0.0,
         maze_nav_prob: float = 0.50,
         boss_waypoint_prob: float = 0.0,
         nav_randomize_state: bool = False,
@@ -630,6 +648,7 @@ class Goal1CerebellumTask(BaseCombatTask):
         self.passive_item_prob = float(passive_item_prob)
         self.danger_close_px = float(danger_close_px)
         self.danger_close_penalty = float(danger_close_penalty)
+        self.boss_engage_penalty = float(boss_engage_penalty)
         self.maze_nav_prob = float(maze_nav_prob)
         self.boss_waypoint_prob = float(boss_waypoint_prob)
         self.nav_randomize_state = bool(nav_randomize_state)
@@ -641,6 +660,12 @@ class Goal1CerebellumTask(BaseCombatTask):
         self.bomb_retreat_potential = float(bomb_retreat_potential)
         self.bomb_max_play_frames = int(bomb_max_play_frames)
         self._bomb_sprite_id = 7  # 1-based index of "bomb" in schema/obs_v5.json vocab.sprites
+        from .model import load_obs_vocab
+        _spr = load_obs_vocab()["sprites"]
+        self._boss_body_ids = tuple(
+            idx + 1 for idx, name in enumerate(_spr)
+            if name.startswith("boss_") and not name.endswith(("_segment", "_tip"))
+        )
 
         self._combat_rehearsal = Goal0cMixTask(
             reward_cfg=self.reward_cfg,
@@ -1372,17 +1397,32 @@ class Goal1CerebellumTask(BaseCombatTask):
 
             if intent.mode != IntentMode.GOTO_POINT:
                 # Gentle standoff shaping in COMBAT: discourage hugging live enemies inside danger_close_px + r
-                if use_standoff and enemies_now > 0 and float(next_obs["player"][i, 6]) < 0.5:
+                if enemies_now > 0:
                     en = next_obs["enemies"][i]
                     alive = en[:, 0] > 0.5
                     if alive.any():
                         px, py = float(next_obs["player"][i, 0]), float(next_obs["player"][i, 1])
-                        dists = np.hypot(en[alive, 1] - px, en[alive, 2] - py)
-                        thresh = self.danger_close_px + np.maximum(en[alive, 6], 0.0)
-                        prox = np.clip(1.0 - dists / np.maximum(thresh, 1.0), 0.0, 1.0)
-                        max_prox = float(prox.max())
-                        if max_prox > 0.0:
-                            rew[i] -= float(self.danger_close_penalty * max_prox)
+                        if use_standoff and float(next_obs["player"][i, 6]) < 0.5:
+                            dists = np.hypot(en[alive, 1] - px, en[alive, 2] - py)
+                            thresh = self.danger_close_px + np.maximum(en[alive, 6], 0.0)
+                            prox = np.clip(1.0 - dists / np.maximum(thresh, 1.0), 0.0, 1.0)
+                            max_prox = float(prox.max())
+                            if max_prox > 0.0:
+                                rew[i] -= float(self.danger_close_penalty * max_prox)
+                        # Gentle boss engagement shaping: discourage wall-camping outside effective shot range
+                        if self.boss_engage_penalty > 0.0 and float(next_obs["hud"][i, 3]) > 0.5 and self._boss_body_ids:
+                            en_alive = en[alive]
+                            is_boss_body = np.isin(np.rint(en_alive[:, 0]).astype(np.int32), self._boss_body_ids)
+                            if is_boss_body.any():
+                                b_rows = en_alive[is_boss_body]
+                                b_dists = np.hypot(b_rows[:, 1] - px, b_rows[:, 2] - py)
+                                k_min = int(np.argmin(b_dists))
+                                d_boss = float(b_dists[k_min])
+                                b_r = max(float(b_rows[k_min, 6]), 0.0)
+                                p_range = float(next_obs["player"][i, 19]) if float(next_obs["player"][i, 15]) > 0.5 else 320.0
+                                eff_range = max(160.0, p_range + b_r - 24.0)
+                                if d_boss > eff_range:
+                                    rew[i] -= float(self.boss_engage_penalty * min((d_boss - eff_range) / 180.0, 1.0))
                 continue
 
             prev_px, prev_py = float(prev_obs["player"][i, 0]), float(prev_obs["player"][i, 1])
@@ -1720,8 +1760,235 @@ class Goal2Floor2Task(Goal1CerebellumTask):
             self._is_nav_only[i] = False
 
 
+class Goal3Floor3Task(Goal2Floor2Task):
+    """Goal 3 (`obs_v7`, `goal_dim = 10`) curriculum for Floor 3 (Forgotten Branches) + sequential Floor 1 -> 3.
+
+    Extends `Goal2Floor2Task` with an 8-bucket mixture focused on `boss="octopus_merge"` (standard + Phase-2
+    DPS/HP scaffold) and Floor-3 Forgotten Branches combat (`cherry_pick` pairs, `stale_branch`, `detached_head` +
+    `detached_head_tag`, `orphan_commit`, etc.), while rehearsing Floor 1, Floor 2 (`infinite_loop` + `rogue_swarm`),
+    geodesic nav, and `BOMB_POINT`.
+
+    Buckets (default weights = 0.10, 0.14, 0.24, 0.26, 0.08, 0.04, 0.08, 0.06):
+      0 (Floor-1 rehearsal):         40% non-boss F1, 30% Monolith, 30% Stakeholder
+      1 (Floor-2 rehearsal):         45% F2 combat, 45% Infinite Loop, 10% Rogue Swarm
+      2 (Floor-3 Branches combat):   2-5 Floor-3 enemies (+ optional cherry pair / orphan_commit / hallucination)
+      3 (Octopus Merge standard):    Floor-3 `boss="octopus_merge"` (480 HP)
+      4 (Octopus Merge scaffold):    Floor-3 `boss="octopus_merge"` with fair F1-F3 DPS & HP scaffold
+      5 (Infinite Loop extra):       Floor-2 `boss="infinite_loop"` rehearsal
+      6 (Geodesic nav):              75% cleared maze/door/boss-point nav + 25% contested Floor-3 nav
+      7 (BOMB_POINT):                Cleared-room wall-crack & rock/prop bomb-and-retreat cycles
+    """
+
+    name = "goal3_floor3"
+
+    def __init__(
+        self,
+        reward_cfg: RewardConfig | None = None,
+        *,
+        weights: Sequence[float] = (0.10, 0.14, 0.24, 0.26, 0.08, 0.04, 0.08, 0.06),
+        **kwargs: Any,
+    ):
+        w = np.asarray(weights, dtype=np.float64)
+        if len(w) != 8 or (w < 0).any() or w.sum() <= 0:
+            raise ValueError(f"Goal3Floor3Task expects 8 non-negative weights summing > 0, got {weights}")
+        super().__init__(reward_cfg=reward_cfg, weights=(0.14, 0.28, 0.20, 0.08, 0.06, 0.02, 0.12, 0.10), **kwargs)
+        self.weights = tuple((w / w.sum()).tolist())
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        bucket = int(rng.choice(8, p=self.weights))
+        self._env_bucket[env_index] = bucket
+        self._env_special_nav[env_index] = False
+        self._env_nav_mode[env_index] = "combat"
+        door = self._pick_door(rng)
+
+        if bucket == 0:
+            # Floor-1 rehearsal (40% non-boss, 30% Monolith, 30% Stakeholder)
+            sub = float(rng.random())
+            if sub < 0.30:
+                layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                return TestRoom(
+                    depth=1, boss="monolith", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            if sub < 0.60:
+                layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                return TestRoom(
+                    depth=1, boss="stakeholder", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            sc = self._combat_rehearsal.scenario(rng, env_index, episode_index)
+            if isinstance(sc, TestRoom):
+                p_base = sc.player if isinstance(sc.player, Player) else None
+                aug = self._augment_player(rng, p_base, allow_passive=True)
+                if aug is not sc.player:
+                    return TestRoom(
+                        seed=sc.seed, depth=sc.depth, enemies=sc.enemies, boss=sc.boss,
+                        layout=sc.layout, door=sc.door, player=aug, end_on=sc.end_on,
+                        max_play_frames=sc.max_play_frames,
+                    )
+            return sc
+
+        if bucket == 1:
+            # Floor-2 rehearsal (45% F2 combat, 45% Infinite Loop, 10% Rogue Swarm)
+            sub = float(rng.random())
+            if sub < 0.45:
+                layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                return TestRoom(
+                    depth=2, boss="infinite_loop", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            if sub < 0.55:
+                layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                return TestRoom(
+                    depth=2, boss="rogue_swarm", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            lay_roll = float(rng.random())
+            layout = (
+                "generated" if lay_roll < 0.45 else
+                str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))]) if lay_roll < 0.75 else
+                str(HAZARD_LAYOUTS[int(rng.integers(0, len(HAZARD_LAYOUTS)))])
+            )
+            n_en = int(rng.integers(2, 5))
+            en_list = [str(rng.choice(FLOOR2_ENEMIES, p=FLOOR2_ENEMY_WEIGHTS)) for _ in range(n_en)]
+            return TestRoom(
+                depth=2, enemies=tuple(en_list), layout=layout, door=door,
+                player=self._augment_player(rng, None, allow_passive=True),
+                end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        if bucket == 2:
+            # Floor-3 Forgotten Branches combat rooms
+            lay_roll = float(rng.random())
+            if lay_roll < 0.45:
+                layout: Any = "generated"
+            elif lay_roll < 0.75:
+                layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+            else:
+                layout = str(HAZARD_LAYOUTS[int(rng.integers(0, len(HAZARD_LAYOUTS)))])
+            n_en = int(rng.integers(2, 5))
+            en_list: list[str] = []
+            for _ in range(n_en):
+                eid = str(rng.choice(FLOOR3_ENEMIES, p=FLOOR3_ENEMY_WEIGHTS))
+                en_list.append(eid)
+                if eid == "cherry_pick" and len(en_list) < 5:
+                    en_list.append("cherry_pick")  # natural Cherry-Pick pair
+            if rng.random() < 0.18:
+                en_list.append("orphan_commit")
+            if rng.random() < 0.15:
+                en_list.append("hallucination")
+            player: Player | None = (
+                Player(health=int(rng.choice([2, 3, 4, 6], p=[0.25, 0.35, 0.25, 0.15])), max_health=6)
+                if rng.random() < self.low_hp_prob
+                else None
+            )
+            player = self._augment_player(rng, player, allow_passive=True)
+            return TestRoom(
+                depth=3, enemies=tuple(en_list), layout=layout, door=door,
+                player=player, end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        if bucket in (3, 4):
+            # Floor-3 Boss: Octopus Merge (standard vs fair Floor-1-3 DPS+HP scaffold)
+            layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            if bucket == 4:
+                dps_pool = (
+                    ("stack_overflow",),
+                    ("prompt_caching",),
+                    ("stack_overflow", "mech_keyboard"),
+                    ("benchmark_overfitting",),
+                    ("stack_overflow", "prompt_caching"),
+                    ("confident_hallucination", "extra_gpu"),
+                )
+                dps_items = dps_pool[int(rng.integers(0, len(dps_pool)))]
+                pushes = int(rng.choice([0, 1, 2], p=[0.20, 0.60, 0.20]))
+                p_base = Player(items=dps_items, health=8, max_health=8, guardrails=2, pushes=pushes)
+                player = self._augment_player(rng, p_base, allow_passive=False)
+            else:
+                player = self._augment_player(rng, None, allow_passive=True)
+            return TestRoom(
+                depth=3, boss="octopus_merge", layout=layout, door=door,
+                player=player, end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+            )
+
+        if bucket == 5:
+            # Extra Infinite Loop standard rehearsal
+            layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            return TestRoom(
+                depth=2, boss="infinite_loop", layout=layout, door=door,
+                player=self._augment_player(rng, None, allow_passive=True),
+                end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+            )
+
+        if bucket == 6:
+            # Geodesic nav across depths 1-3: 75% cleared maze/door/boss-point nav, 25% contested F3 nav
+            depth = int(rng.choice([1, 2, 3]))
+            if rng.random() < 0.75:
+                self._env_nav_mode[env_index] = "cleared_nav"
+                lay_roll = float(rng.random())
+                if lay_roll < self.maze_nav_prob:
+                    layout = str(MAZE_NAV_LAYOUTS[int(rng.integers(0, len(MAZE_NAV_LAYOUTS)))])
+                elif lay_roll < 0.85:
+                    layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+                else:
+                    layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                    self._env_special_nav[env_index] = True
+                max_hp = int(rng.choice([6, 6, 6, 8]))
+                hp = int(rng.integers(1, max_hp + 1))
+                nav_player = Player(
+                    health=hp, max_health=max_hp,
+                    guardrails=int(rng.choice([0, 0, 1, 2])),
+                    credits=int(rng.integers(0, 20)),
+                    pushes=int(rng.integers(0, 4)),
+                    approvals=int(rng.integers(0, 3)),
+                )
+                return TestRoom(
+                    depth=depth, enemies=(), layout=layout, door=door,
+                    player=self._augment_player(rng, nav_player, allow_passive=True),
+                    end_on=(), max_play_frames=self.nav_max_play_frames,
+                )
+            self._env_nav_mode[env_index] = "contested_nav"
+            layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+            n_en = int(rng.integers(1, 4))
+            en_list = [str(rng.choice(FLOOR3_ENEMIES, p=FLOOR3_ENEMY_WEIGHTS)) for _ in range(n_en)]
+            return TestRoom(
+                depth=3, enemies=tuple(en_list), layout=layout, door=door,
+                player=self._augment_player(rng, None, allow_passive=True),
+                end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        # Bucket 7: Cleared-room BOMB_POINT across depths 1-3
+        self._env_nav_mode[env_index] = "bomb"
+        depth = int(rng.choice([1, 2, 3]))
+        lay_roll = float(rng.random())
+        if lay_roll < 0.45:
+            layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+        elif lay_roll < 0.80:
+            layout = str(MAZE_NAV_LAYOUTS[int(rng.integers(0, len(MAZE_NAV_LAYOUTS)))])
+        else:
+            layout = str(LIGHT_LAYOUTS[int(rng.integers(0, len(LIGHT_LAYOUTS)))])
+        max_hp = int(rng.choice([6, 6, 6, 8]))
+        hp = int(rng.integers(2, max_hp + 1))
+        bomb_player = Player(
+            health=hp, max_health=max_hp,
+            guardrails=int(rng.choice([0, 0, 1, 2])),
+            credits=int(rng.integers(0, 20)),
+            pushes=int(rng.choice([1, 2, 2, 3])),
+            approvals=int(rng.integers(0, 3)),
+        )
+        return TestRoom(
+            depth=depth, enemies=(), layout=layout, door=door,
+            player=self._augment_player(rng, bomb_player, allow_passive=True),
+            end_on=(), max_play_frames=self.bomb_max_play_frames,
+        )
+
+
 def make_task(name: str, reward_cfg: RewardConfig | None = None, **kwargs: Any) -> BaseCombatTask:
-    """Create a Goal 0 / Goal 1 / Goal 2 training task by short name."""
+    """Create a Goal 0 / Goal 1 / Goal 2 / Goal 3 training task by short name."""
     if name == "single_bug":
         return SingleBugTask(reward_cfg=reward_cfg, **kwargs)
     if name == "goal0_mix":
@@ -1732,4 +1999,6 @@ def make_task(name: str, reward_cfg: RewardConfig | None = None, **kwargs: Any) 
         return Goal1CerebellumTask(reward_cfg=reward_cfg, **kwargs)
     if name == "goal2_floor2":
         return Goal2Floor2Task(reward_cfg=reward_cfg, **kwargs)
+    if name == "goal3_floor3":
+        return Goal3Floor3Task(reward_cfg=reward_cfg, **kwargs)
     return FixedScenarioCombatTask(name, reward_cfg=reward_cfg)

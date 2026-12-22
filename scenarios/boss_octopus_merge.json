@@ -1,0 +1,11 @@
+{
+  "description": "Octopus Merge boss fight on floor 3 (Forgotten Branches) in special_pillars (fair obs_v7).",
+  "kind": "test_room",
+  "depth": 3,
+  "boss": "octopus_merge",
+  "layout": "special_pillars",
+  "endOn": [
+    "boss_kill"
+  ],
+  "maxPlayFrames": 7200
+}

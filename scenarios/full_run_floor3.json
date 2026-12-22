@@ -1,0 +1,9 @@
+{
+  "description": "A normal run starting on floor 3 (Forgotten Branches) that ends when the player takes floor 3's trapdoor, or after 15 minutes (fair obs_v7).",
+  "kind": "full_run",
+  "depth": 3,
+  "endOn": [
+    "floor_exit"
+  ],
+  "maxPlayFrames": 54000
+}

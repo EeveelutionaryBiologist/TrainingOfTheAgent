@@ -1374,6 +1374,66 @@ Audited 200 live Floor-2 (*Legacy Codebase*) runs (`avg = 14.0 rooms/floor`, `98
 2. **Floor 1 shattered 90% (`91.0%`, `182/200`)** with timeouts down to `2.5%` and `0.90` secrets/episode — proving Floor-2 combat/boss exposure + Cortex unstick recovery lifted Floor 1 too instead of hurting it.
 3. **Zero hard wall yet!** Ready to commit & merge `floor2-obs-v6` → `main` and push into **Floor 3 (*Forgotten Branches*, `obs_v7`)** + sequential **`F1 → F2 → F3`**!
 
+---
+
+## Entry 22 — 2026-12-22 (`branch: floor3-obs-v7`): Fair `obs_v7` + Floor 3 (*Forgotten Branches*) & Sequential `F1 → F2 → F3` (`goal3_v3_obs_v7.pt`) — Un-Itemed Octopus Merge `0% → 91.5%` (`7` Hitless) + `30.6%` Conditional Floor-3 Boss Clears!
+
+### 1. Pre-Floor-3 Layer-2 Replay-Review Fixes (Committed on `main` `462caeb`)
+
+From watching the `goal2_v2` `F1 → F2` highlight replay (`EVAL-F12-0001`), fixed two real Layer-2 bugs before branching:
+1. **`AlgorithmicCortex` pickup-before-trapdoor (`cortex.py`):** Swapped Step 3 (`trapdoor`) and Step 4 (`useful loose pickups`) so the agent collects boss-room hearts, guardrails, and resources **before** jumping into the trapdoor.
+2. **`Hippocampus` Warp-Pipe door-crossing false positive (`hippocampus.py`):** Tightened `_detect_room_step` to require **both** exit and entry door alignment plus live minimap center icon mismatch detection, so corner Warp Pipe teleports (e.g., `(800, 160) → (480, 416)`) relocalize via the minimap instead of falsely marking an unvisited adjacent Treasure Room as visited. Added regression tests #5 and #6 in `tests/test_two_layer.py`.
+
+### 2. 200-Floor Audit & Strictly Fair `obs_v7` (`js/core/observe.js`, `schema/obs_v7.json`)
+
+Audited 200 live Floor-3 (*Forgotten Branches*) dungeons (`avg = 17.0 rooms/floor`, `100/200` Terms rooms, `219/200` Secret rooms, `3,418` rooms, `200` boss rooms total) and implemented 100% §3.3-fair Floor-3 coverage (**0 review-gate gaps across 200 floors**):
+- **Byte layout unchanged (`8,196` B/env), `num_sprites: 47 → 60`** (appending 13 Floor-3 sprite IDs `48..60`; all Floor-1/2 IDs unchanged; warm-start expands `entity_enc.sprite_emb.weight: (48, 16) → (61, 16)`):
+  - **`cherry_pick`**: `enemy_cherry_pick[_angry]`, hop elevation `z = s.h`, `puff` `windup` glow.
+  - **`stale_branch`**: `enemy_stale_branch[_yellow|_brown|_bare]`, bare lunge `target` ray.
+  - **`detached_head` + `detached_head_tag`**: `enemy_detached_head[_lost]`, `enemy_detached_head_tag[_glow]` (`flip = p.x < e.x`, amber `windup`).
+  - **`orphan_commit`**: visible fade/blink `alpha` strictly during the last `fadeAt = 3s` (hidden `s.life` never leaked earlier).
+  - **`octo_arm` (`boss_octopus_merge_tip`)**: ONLY the 8 visible arm tips emitted (inner segments draw no sprite, so `hud.enemies_total == 9`), with `slamTell` `target`, `sweepTell` `ring`, tip-shot `windup` glow, and `noFrost`.
+  - **`octopus_merge` (`boss_octopus_merge`)**: Phase-2 `stream == 'tell'` `windup` + ray `(tx, ty)`, `stream == 'fire'` `ring`.
+- **New 500-seed Floor-3 scenarios & suites:** `boss_octopus_merge` (`EVAL-OM-`, 480 HP, `maxPlayFrames: 7200`), `floor3_mixed` (`EVAL-F3M-`), `full_run_floor3` (`EVAL-F3R-`, `maxPlayFrames: 54000`), and `full_run_f1_f3` (`EVAL-F13-`, `endDepth: 3`, `maxPlayFrames: 108000`).
+- **Verification:** **63/63 JS tests** and **103/103 Python tests** passing (including full renderer cross-checks + §3.3 hidden-state proofs for all Floor-3 enemies & `octopus_merge`, plus `Goal3Floor3Task` and `boss_engage_penalty` tests).
+
+### 3. Three-Stage Training & The `boss_engage_penalty` Breakthrough (`Goal3Floor3Task`, 12M Decisions on 1× RTX 4090)
+
+- **Zero-Shot (`goal2_v2_obs_v6.pt`, n=56):** `floor3_mixed` was already **`100.0%` (`56/56`, `0.73` dmg_in)** completely zero-shot! But un-itemed `boss_octopus_merge` was **`0.0%`** (`100%` death, `140.3 / 480` dmg_out), `full_run_floor3` **`3.6%`**, and `full_run_f1_f3` **`8.9%`**.
+- **Stage 1 (`goal3_floor3_v1`, 4M dec from `goal2_v2_obs_v6.pt`, `checkpoints/goal3_v1_obs_v7.pt`):** Learned to survive Octopus Merge (`70.5%` survival vs `0%` zero-shot, `341.1` dmg_out), **but timed out `70.0%`** (`0.5%` win).
+- **Stage 2 (`goal3_floor3_v2b`, 4M dec from `goal3_v1_obs_v7.pt`, `boss_time_penalty: 0.005`, `checkpoints/goal3_v2_obs_v7.pt`):**
+  - *(Note: an aborted `v2a` run that cut `nav` weight `0.14 → 0.06` spiked `full_run_f1_f2` timeouts to `81.7%` by `u0070`; restoring `nav: 0.14` + `bomb_point: 0.08` immediately cured it.)*
+  - On **itemed** Octopus Merge (`stack_overflow` + `mech_keyboard`, n=56), `v2b` already hit **`100.0%` (`56/56`, `3.07` dmg_in)**!
+  - Yet **un-itemed** Octopus Merge stayed stuck at **`5.0%` (`74.0%` timeout, `389.9` dmg_out)**.
+  - **Root-cause replay telemetry (`EVAL-OM-0000..0003`):** The agent spent **`65–81%` of the fight `>350 px` from the boss hub** (`meanDist = 377–429 px`), firing ~300 shots into thin air past `stats.range = 320 px`! Terminal `timeout_penalty` at `120 s` (`1,800` decisions) had `0.996^1800 = 0.0007` discounted gradient, while `danger_close_px = 88.0` repelled the agent from the 8 outstretched `octo_arm` tips (`180 px` from hub).
+- **Stage 3 (`goal3_floor3_v3`, 4M dec from `goal3_v2_obs_v7.pt`, `checkpoints/goal3_v3_obs_v7.pt`, `3.27 MB`, `u0280`):**
+  - Added general, strictly fair **`boss_engage_penalty: 0.025`** in `Goal1CerebellumTask.step_goal_reward` (penalizes wall-camping beyond `player.range + boss.r - 24` when `hud.boss_bar == 1`) and relaxed `danger_close_px: 88.0 → 64.0`.
+  - **Instant mechanistic breakthrough:** Un-itemed `boss_octopus_merge` rocketed **`5.0% → 85.0%` (u70) → `91.5%` (`183/200` at u280, `0.5%` timeout, `2.90` dmg_in, `7/200` hitless, `99.3 s` median kill)**!
+
+### 4. Progression Table: Zero-Shot → `v1` → `v2b` → `v3` (`goal3_v3_obs_v7.pt`, Stochastic Policy)
+
+| Suite | Zero-Shot (`goal2_v2`, n=56) | `goal3_v1` (n=200) | `goal3_v2b` (n=200) | **`goal3_v3` (`u0280`)** | `v3` Key Metrics |
+|---|---:|---:|---:|---:|---|
+| **`boss_octopus_merge`** (un-itemed, 480 HP) | `0.0%` (`140.3` dmg) | `0.5%` (`70.0%` to) | `5.0%` (`74.0%` to) | **91.5%** (`183/200`) | `8.0%` die, **`0.5%` to**, `2.90` dmg_in, **`7/200` hitless**, `99.3 s` med |
+| **`floor3_mixed`** | `100.0%` (`0.73` dmg) | `98.0%` | `99.0%` | **99.0%** (`198/200`) | **`0.0%` die**, `1.0%` to, `0.73` dmg_in |
+| **`boss_infinite_loop`** | `76.5%` (`goal2_v2`) | `53.5%` | `57.5%` | **63.5%** (`127/200`) | `36.5%` die, `0.0%` to, `4.30` dmg_in |
+| **`full_run_floor1`** | `91.0%` (`goal2_v2`) | — | — | **84.8%** (`95/112`) | `9.8%` die, `5.4%` to, `5` hitless, `0.75` sec/ep (`94.6%` on first 56!) |
+| **`full_run_floor2`** | `53.0%` (`goal2_v2`) | — | — | **36.6%** (`41/112`) | `50.0%` die, `13.4%` to, `0.67` sec/ep |
+| **`full_run_floor3`** (cold-start, 0 items) | `3.6%` (`2/56`) | `9.0%` | `5.5%` | **9.5%** (`19/200`) | `75.0%` die (17 rooms, 1.6× HP), `15.5%` to, `0.46` sec/ep |
+| **`full_run_f1_f3`** (sequential 3-floor) | `8.9%` (`5/56`) | — | `10.7%` (`6/56`) | **11.6%** (`13/112`) | Funnel: **`86.6%` F1 (`97/112`) → `43.8%` F2 (`49/112`, `50.5%` cond) → `13.4%` F3 boss kill (`15/112`, `30.6%` cond!) → `11.6%` exit (`13/112`)**, `1.01` sec/ep |
+| **Isolated `BOMB_POINT`** | `82.1%` W / `72.4%` R | — | — | **84.6% W / 82.8% R** | `100%` plant, `97.4%` W safe, **`0` double bombs** |
+
+*(Diagnostic note: deterministic `:det` argmax eval freezes in cleared `pit_island`/`rock_bands` corners, spiking timeouts to `13.4%` F1 / `28.6%` F2 / `49.1%` F1→F3 vs `5.4%` / `13.4%` / `33.9%` stochastic — always evaluate `TwoLayerPolicy` in default stochastic mode.)*
+
+### 5. Key Takeaways & Next Options
+
+1. **Floor-3 combat & Octopus Merge are decisively solved (`99.0%` `floor3_mixed`, `91.5%` un-itemed `boss_octopus_merge` with `7` hitless, `100%` itemed)!**
+2. **Multi-floor snowballing scales to 3 floors:** Cold-start Floor 3 (0 items across 17 rooms of 1.6× HP enemies) clears `9.5%`, whereas runs arriving on Floor 3 from `F1 → F2` kill Boss 3 **`30.6%`** of the time (`15/49`, `13/49 = 26.5%` full 3-floor exits — with 3 recorded full `F1 → F2 → F3` clears right in the first 14 seeds: `EVAL-F13-0000`, `0001`, `0011`!).
+3. **Clear, fixable headroom on multi-floor `F1 → F2 → F3` (no hard wall yet!):**
+   - `30.6%` (`15/49`) of runs reaching Floor 3 timed out (`33.9%` cumulative timeouts across 3 floors), and Floor-2 combat/Infinite Loop drifted slightly during 12M Floor-3-heavy steps (`53% → 37–44%`).
+   - Either a short balanced F1–F3 polish run (lifting F2 back to `55%+` + `pit_island` nav to push `F1 → F2 → F3` toward `25–30%+`) OR moving straight on to **Floor 4 (*Production*, `obs_v8`)** is cleanly open!
+
+
 
 
 

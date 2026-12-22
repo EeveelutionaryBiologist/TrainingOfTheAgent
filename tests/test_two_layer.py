@@ -400,6 +400,31 @@ def test_reward_v5_hitless_denied_and_standoff():
     assert np.isclose(out[0], -0.01, atol=1e-5)
     assert np.isclose(out[1], 0.0, atol=1e-5)
 
+    # Verify boss_engage_penalty fires ONLY when boss_bar==1 and boss body is beyond player.range + boss.r - 24
+    btask = Goal1CerebellumTask(reward_cfg=rc, boss_engage_penalty=0.025)
+    btask._ensure_nav_buffers(2)
+    btask._intents = [Intent.combat(), Intent.combat()]
+    bobs = {
+        "player": np.zeros((2, 29), dtype=np.float32),
+        "hud": np.zeros((2, 11), dtype=np.float32),
+        "enemies": np.zeros((2, 32, 20), dtype=np.float32),
+        "tiles": np.zeros((2, 9, 15), dtype=np.int32),
+        "doors": np.zeros((2, 4, 5), dtype=np.float32),
+    }
+    bobs["player"][:, 0] = 200.0; bobs["player"][:, 1] = 288.0
+    bobs["player"][:, 15] = 1.0; bobs["player"][:, 19] = 320.0  # stats_visible=1, range=320
+    bobs["hud"][:, 3] = 1.0; bobs["hud"][:, 7] = 1.0  # boss_bar=1, enemies_total=1
+    octo_id = float(load_obs_vocab("v7")["sprites"].index("boss_octopus_merge") + 1)
+    # Env 0: boss hub at d=424 (r=38 -> eff_range=334 -> excess=90 -> penalty=0.025*0.5=0.0125)
+    bobs["enemies"][0, 0, 0] = octo_id; bobs["enemies"][0, 0, 1] = 624.0; bobs["enemies"][0, 0, 2] = 288.0; bobs["enemies"][0, 0, 6] = 38.0
+    # Env 1: boss hub at d=280 (inside eff_range=334 -> penalty=0.0)
+    bobs["enemies"][1, 0, 0] = octo_id; bobs["enemies"][1, 0, 1] = 480.0; bobs["enemies"][1, 0, 2] = 288.0; bobs["enemies"][1, 0, 6] = 38.0
+    bout = btask.step_goal_reward(
+        bobs, bobs, np.zeros(2, np.float32), np.zeros(2, bool), np.zeros(2, bool), {"reset": np.zeros(2, bool)}
+    )
+    assert np.isclose(bout[0], -0.0125, atol=1e-5)
+    assert np.isclose(bout[1], 0.0, atol=1e-5)
+
 
 def test_cerebellum_v4_config_and_active_items():
     """Verify goal1_cerebellum_v4.yaml loads cleanly and equips active items in live BotaEnv."""
@@ -922,7 +947,7 @@ def test_goal2_floor2_sequential_f1_f2_and_ppo_smoke(tmp_path):
     # 2. Goal2Floor2Task YAML config + PPO smoke run with obs_v5 -> obs_v6 warm-start
     cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal2_floor2_v1.yaml"
     ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
-    assert explicit and ppo_y.task == "goal2_floor2" and mod_y.num_sprites == 47
+    assert explicit and ppo_y.task == "goal2_floor2" and mod_y.num_sprites == 60
     task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
     assert isinstance(task, Goal2Floor2Task)
 
@@ -939,6 +964,69 @@ def test_goal2_floor2_sequential_f1_f2_and_ppo_smoke(tmp_path):
         num_minibatches=2,
         out_dir=str(tmp_path),
         run_name="g2_smoke",
+        init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
+        save_every_updates=1,
+        eval_every_updates=0,
+        eval_suites=(),
+        progress_bar=False,
+    )
+    run_dir = train_ppo(ppo_cfg, mod_y, rew_y)
+    assert (run_dir / "checkpoints" / "latest.pt").is_file()
+
+
+def test_goal3_floor3_obs_v7_warm_start_and_ppo_smoke(tmp_path):
+    """Verify obs_v6->obs_v7 warm-start exactness and Goal3Floor3Task PPO smoke run."""
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.model import load_state_dict_compat, obs_to_torch
+    from bota_agent.ppo import PPOConfig, train_ppo
+    from bota_agent.tasks import Goal3Floor3Task, make_task
+
+    # 1. obs_v6 (47) -> obs_v7 (60) zero-init warm-start preserves exact step-0 Floor-1 outputs
+    torch.manual_seed(0)
+    net6 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v6"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    net6.eval()
+    net7 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v7"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    expanded = load_state_dict_compat(net7, net6.state_dict())
+    net7.eval()
+    assert any("entity_enc.sprite_emb.weight" in e for e in expanded)
+
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=("bug",), layout="pillars")), frame_skip=4)
+    try:
+        obs, _ = env.reset(seed=0)
+        b_obs = {k: v[None] for k, v in obs.items()}
+        t_obs = obs_to_torch(b_obs, torch.device("cpu"))
+        goal = torch.from_numpy(encode_intent_np(Intent.combat(), (480.0, 288.0), goal_dim=INTENT_DIM)[None])
+        ggrid = torch.zeros((1, 9, 15), dtype=torch.float32)
+        with torch.no_grad():
+            l6, v6, _ = net6.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+            l7, v7, _ = net7.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+        for a, b in zip(l6, l7):
+            assert torch.allclose(a, b, atol=1e-5)
+        assert torch.allclose(v6, v7, atol=1e-5)
+    finally:
+        env.close()
+
+    # 2. Goal3Floor3Task YAML config + PPO smoke run with obs_v6 -> obs_v7 warm-start
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal3_floor3_v1.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and ppo_y.task == "goal3_floor3" and mod_y.num_sprites == 60
+    task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
+    assert isinstance(task, Goal3Floor3Task)
+
+    ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "goal2_v2_obs_v6.pt"
+    ppo_cfg = PPOConfig(
+        task="goal3_floor3",
+        task_kwargs=dict(ppo_y.task_kwargs),
+        num_envs=8,
+        workers=2,
+        total_decisions=256,
+        rollout_steps=32,
+        seq_len=16,
+        update_epochs=1,
+        num_minibatches=2,
+        out_dir=str(tmp_path),
+        run_name="g3_smoke",
         init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
         save_every_updates=1,
         eval_every_updates=0,

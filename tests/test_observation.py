@@ -13,7 +13,7 @@ import pytest
 from bota_harness import REASONS, Player, ReferenceTask, ScenarioError, ScenarioTask, TestRoom
 from conftest import noop, random_actions
 
-SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v6.json").read_text())
+SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v7.json").read_text())
 
 
 def col(env, field, name):
@@ -24,13 +24,14 @@ def test_layout_is_the_frozen_schema_and_shapes_the_space(make_env, endless_task
     env = make_env(3, endless_task, workers=2)
     assert env.obs_layout == SCHEMA
     d = env.describe()["obs"]
-    assert (d["id"], d["version"], d["bytes"]) == ("v6", 6, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
+    assert (d["id"], d["version"], d["bytes"]) == ("v7", 7, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
     assert d["reviewed"]["enemies"] == [
         "bug", "null_pointer", "memory_leak", "leaklet", "flaky_test", "spaghetti_code", "microservice",
         "race_condition", "jira_ticket", "deprecation_warning", "loop_segment", "hallucination",
         "merge_conflict", "zombie_process", "graphics_glitch", "stack_trace",
+        "cherry_pick", "stale_branch", "detached_head", "detached_head_tag", "orphan_commit", "octo_arm",
     ]
-    assert d["reviewed"]["bosses"] == ["monolith", "infinite_loop", "stakeholder", "rogue_swarm"]
+    assert d["reviewed"]["bosses"] == ["monolith", "infinite_loop", "stakeholder", "rogue_swarm", "octopus_merge"]
     assert d["reviewed"]["familiars"] == ["Duck", "UnitTest"]
     obs, _ = env.reset(seed=0)
     assert list(obs) == [f["name"] for f in SCHEMA["fields"]]
@@ -103,6 +104,11 @@ def test_review_gate_refuses_scenarios_and_ends_episodes(make_env, endless_task)
             env.reset(seed=0, options={"scenario": TestRoom(enemies=enemies)})
     with pytest.raises(ScenarioError, match="enemy:friday_deploy"):
         env.reset(seed=0, options={"scenario": TestRoom(boss="friday_deploy")})
+    # Reviewed in v7: Floor-3 Forgotten Branches enemies & octopus_merge start cleanly under fair observation
+    obs_v7, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=3, enemies=("cherry_pick", "cherry_pick", "stale_branch", "detached_head", "orphan_commit"))})
+    assert (obs_v7["enemy_mask"].sum(axis=1) == 6).all()  # detached_head spawns detached_head_tag
+    obs_om, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=3, boss="octopus_merge", layout="special_pillars")})
+    assert (obs_om["enemy_mask"].sum(axis=1) == 9).all() and (obs_om["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
     # Reviewed in v6: remaining Floor-2 enemies & rogue_swarm start cleanly under fair observation
     obs_v6, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, enemies=("merge_conflict", "zombie_process", "graphics_glitch", "stack_trace"))})
     assert (obs_v6["enemy_mask"].sum(axis=1) == 4).all()
@@ -149,7 +155,7 @@ def test_obs_none_is_a_placeholder_without_gate(make_env):
     obs, _, terminated, truncated, _ = env.step(noop(2))
     assert not (terminated | truncated).any() and env.observation_space.contains(obs)
     with pytest.raises(Exception, match="unknown observation"):
-        make_env(1, obs="v7")
+        make_env(1, obs="v99")
 
 
 def test_after_a_fault_nothing_is_shown(make_env, endless_task):

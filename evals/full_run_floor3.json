@@ -1,0 +1,7 @@
+{
+  "description": "Goal 3a: Standalone Floor 3 (Forgotten Branches) full run on 500 fixed seeds. Success = floor_exit under fair obs_v7.",
+  "scenario": "full_run_floor3",
+  "seed_prefix": "EVAL-F3R-",
+  "episodes": 500,
+  "success": ["floor_exit"]
+}

@@ -452,7 +452,7 @@ class TwoLayerPolicy(Policy):
         self.cerebellum.eval()
         self.cortex_factory = cortex_factory
         self.cortex_meta = dict(cortex_meta) if cortex_meta is not None else None
-        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v6")
+        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v7")
         self.deterministic = bool(deterministic)
         self.seed = int(seed)
         self.name = name

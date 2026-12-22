@@ -451,7 +451,7 @@ class Hippocampus:
         max_history: int = 10,
         max_notes_chars: int = 512,
     ):
-        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v6")
+        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v7")
         self.item_catalog: dict[str, dict[str, Any]] = (
             {str(k): dict(v) for k, v in item_catalog.items()}
             if item_catalog is not None

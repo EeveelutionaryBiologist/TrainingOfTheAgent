@@ -1,0 +1,7 @@
+{
+  "description": "Floor 3 boss suite: Octopus Merge (depth 3, special_pillars) on 500 fixed seeds under fair obs_v7.",
+  "scenario": "boss_octopus_merge",
+  "seed_prefix": "EVAL-OM-",
+  "episodes": 500,
+  "success": ["boss_kill"]
+}

@@ -66,7 +66,7 @@ H_ENEMIES_TOT, H_SHOTS_TOT, H_PICKUPS_TOT, H_ITEMS_TOT = 7, 8, 9, 10
 _SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
 
 
-def load_obs_vocab(obs_id: str = "v6") -> dict[str, list[str]]:
+def load_obs_vocab(obs_id: str = "v7") -> dict[str, list[str]]:
     """Load the frozen observation vocabulary from `schema/obs_<id>.json`."""
     path = _SCHEMA_DIR / f"obs_{obs_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -112,8 +112,8 @@ class ModelConfig:
     d_trunk: int = 256
     gru_update_bias: float = 1.0      # PyTorch GRU z-gate bias (+1.0 -> z0 ~= 0.73)
 
-    # Vocabulary sizes (defaults match schema/obs_v6.json; override from `env.obs_vocab` for future versions)
-    num_sprites: int = 47             # excluding index 0 ("none")
+    # Vocabulary sizes (defaults match schema/obs_v7.json; override from `env.obs_vocab` for future versions)
+    num_sprites: int = 60             # excluding index 0 ("none")
     num_tile_classes: int = 9
     num_prop_kinds: int = 5           # excluding 0 ("none")
     num_door_kinds: int = 6           # excluding 0 ("none")

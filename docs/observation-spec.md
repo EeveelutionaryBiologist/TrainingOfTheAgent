@@ -1,4 +1,4 @@
-# Observation spec, version 6
+# Observation spec, version 7
 
 Status: version 1 built 2026-11-16 and reviewed 2026-11-18; version 2 carried out that review; version 3 (2026-12-10)
 adds reviewed views for `flaky_test`, `spaghetti_code`, `microservice`, and `monolith`; version 4 (2026-12-13) adds
@@ -7,8 +7,11 @@ version 5 (2026-12-13) completes **100% of Floor 1** by adding `hallucination` (
 `stakeholder`, non-Terms `Pedestal` (with visible item & price columns), and familiars (`Duck`, `UnitTest`);
 version 6 (2026-12-21) completes **100% of Floor 2 (Legacy Codebase)** by adding `merge_conflict`, `zombie_process`,
 `graphics_glitch`, `stack_trace`, `rogue_swarm` (`boss_rogue_agent_a..d`), and Terms of Service (`Pedestal.terms` +
-`TermsNotice`, 12 clauses in `vocab.terms_clauses`).
-Code: `js/core/observe.js`. Frozen layout: `schema/obs_v6.json` (`obs_v1.json`–`obs_v5.json` are kept as records).
+`TermsNotice`, 12 clauses in `vocab.terms_clauses`);
+version 7 (2026-12-22) completes **100% of Floor 3 (Forgotten Branches)** by adding `cherry_pick`, `stale_branch`,
+`detached_head` + `detached_head_tag`, `orphan_commit`, and `octopus_merge` + `octo_arm` tips (`num_sprites: 47 → 60`,
+byte layout unchanged at `8,196` B/env).
+Code: `js/core/observe.js`. Frozen layout: `schema/obs_v7.json` (`obs_v1.json`–`obs_v6.json` are kept as records).
 Tests: `js/test/observe.test.js` (what it may contain), `tests/test_observation.py` (transport).
 
 ## The rule and how it is enforced
@@ -195,6 +198,12 @@ Only these may appear. Everything else in the game is behind the gate.
 | **Graphics Glitch** (`graphics_glitch`, `glitch`, `drawUnder`) | Body + flickering translucent ghost copies at the destination during teleport `warn` (`telegraph_kind = target`, `telegraph = 1 - warn / 0.55`, `(tx, ty)` = ghost center). Scrambles HUD areas frame-by-frame. | Hidden `tpCd`, `glitchCd`, next HUD area target. Hit points. |
 | **Stack Trace** (`stack_trace`, `tentacle`, `drawUnder`) | Anchor body (`enemy_stack_trace_head`); dotted aim line + target ring during `trace` (`telegraph_kind = target`, `telegraph = 1 - traceT / 0.52`, `(tx, ty)` = target); extended lash tip during `sting`/`hold` (`telegraph_kind = target`, `(tx, ty)` = drawn tip). | Idle cooldown, remaining retract/hold timers, internal bend phase. Hit points. |
 | **The Rogue Swarm** (`rogue_swarm`, boss `rogue_swarm`, `draw`) | 4-member boss group (`boss_rogue_agent_a..d`, flying); flickering `alpha` while dying; formation glow (`telegraph_kind = windup`, progress `k`); solo dash line (`target`, `(tx, ty)` = aim end); solo spiral ring (`ring`, progress `k`). Boss bar in `hud`. | Formation sequence/timers, solo attack queue, member HP split, survivor heal amount. |
+| **Cherry-Pick** (`cherry_pick`, `cherry`, `draw`) | Paired hoppers (`enemy_cherry_pick` / `enemy_cherry_pick_angry` when enraged); hop height `z = s.h`; `puff` coral glow (`telegraph_kind = windup`, progress `k`). | Remaining `angry` timer, `spitCD`, hop landing target, `orbitDir`, `widowed`. Hit points. |
+| **Stale Branch** (`stale_branch`, `stale`, `draw`) | Aging sprite progression (`enemy_stale_branch` → `_yellow` → `_brown` → `_bare`); bare lunge coral aim ray (`telegraph_kind = target`, progress `k`, `(tx, ty)` = visible ray end). | Exact `age`, lunge cooldown `cd`, remaining `lunge`/`recover` timers. Hit points. |
+| **Detached HEAD** (`detached_head`, `detached_body`, `drawUnder`) | Swaps sprite `enemy_detached_head` → `enemy_detached_head_lost` when tag dies; draws dashed tether under body. | `sayCd`, `wanderT`, `snapT`. Hit points. |
+| **Detached HEAD Tag** (`detached_head_tag`, `detached_tag`, `draw`) | Flying orbiting tag (`enemy_detached_head_tag` / `_glow` during warn), arrow flipped toward player (`flip = p.x < e.x`); amber eye glow (`telegraph_kind = windup`, progress `k`). | Shot cooldown when `!warn`, `linked`/`panic` mode flag, `swing`, `turnT`. Hit points. |
+| **Orphan Commit** (`orphan_commit`, `orphan`, `draw`) | Bonus credit runner (`enemy_orphan_commit`); fades/blinks (`alpha`) during the last `fadeAt` (3 s) before garbage collection. | Remaining `life` while `life >= fadeAt`, credit drop count. Hit points. |
+| **Octopus Merge** (`octopus_merge` + `octo_arm`, boss `octopus_merge`, `draw`) | Flying root hub (`boss_octopus_merge`) + 8 visible arm tips (`boss_octopus_merge_tip`, inner segments draw no sprite and are omitted so total = 9). Hub Phase-2 stream tell (`windup` + ray `(tx, ty)`) and stream fire (`ring`); arm tips report `slamTell` (`target`, `(tx, ty)`), `sweepTell` (`ring`, midpoint `(tx, ty)`), and tip shot glow (`windup`). Boss bar in `hud`. | Merge threshold, attack cooldowns, stream direction, waypoint target, arm merge queue, `popIn` timers. |
 | Projectiles (`Projectile`) | A circle in the side's colour with its radius, or its own sprite. | Damage, remaining range, flags such as homing or piercing (their effect shows only as motion). |
 | Bomb (`Bomb`) | Sprite, blinking; faster in the last 0.6 s. | Exact fuse, damage, blast radius. |
 | Pickups (`Pickup`), all 11 types | Sprite, price tag, the opened chest. | The short delay before a fresh drop can be collected. What a chest holds. |
@@ -206,12 +215,12 @@ Only these may appear. Everything else in the game is behind the gate.
 "Body only" means the enemy's behaviour has no drawing code of its own, so everything it shows is what
 `AI.drawBody` and the shadow draw. The observer verifies this against the loaded game.
 
-Not reviewed, therefore refused for now: remaining 34 enemy ids (among them Trojan), 10 further bosses,
+Not reviewed, therefore refused for now: remaining 28 enemy ids (among them Trojan), 9 further bosses,
 shots with sprites of their own.
 
 ## The special cases of §3.3
 
-| Case | Status (v6) | Test |
+| Case | Status (v7) | Test |
 |---|---|---|
 | Hallucination | **Reviewed in v5:** while disguised, reported exclusively in `pickups` as its disguise pickup sprite (never in `enemies` or `enemies_total`); moves to `enemies` only once revealed. Cross-checked against renderer. | "obs_v5: hallucination disguise/reveal" |
 | Trojan | Refused by the gate. Its later view must also paint the tile grid as a prop. | "review gate" tests |

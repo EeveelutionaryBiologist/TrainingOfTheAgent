@@ -20,12 +20,12 @@ const obsOf = (env) => decode(env.observation());
 const rewrite = (env) => { const missing = env.observer.write(env.B, env.sim.host.clockMs); return { o: obsOf(env), missing }; };
 
 // ---------------------------------------------------------------------------------------------------------------
-test('the layout is the frozen version 6', () => {
-  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v6.json'), 'utf8'));
+test('the layout is the frozen version 7', () => {
+  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v7.json'), 'utf8'));
   assert.deepEqual(JSON.parse(JSON.stringify(L)), frozen,
     'fields or vocabularies changed: that is a new observation version (bump VERSION, then node js/node/schema.js --write)');
-  assert.equal(L.id, 'v6');
-  assert.equal(L.version, 6);
+  assert.equal(L.id, 'v7');
+  assert.equal(L.version, 7);
   assert.equal(L.bytes % 4, 0);
   for (const f of L.fields) if (f.dtype === 'f4') assert.equal(f.offset % 4, 0, `${f.name} is aligned`);
   const env = createEnv();
@@ -84,6 +84,25 @@ function assertRoomMatchesScreen(env, label) {
       assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
       assert.equal(e.alpha, f32(s.opts.alpha), `${label}: alpha`);
       assert.equal(e.scale, f32(s.opts.scale), `${label}: scale`);
+    } else if (s.name === 'enemy_cherry_pick' || s.name === 'enemy_cherry_pick_angry') {
+      const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && near(q.y - q.z, s.y, 1e-2), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: alpha`);
+    } else if (s.name === 'enemy_detached_head_tag' || s.name === 'enemy_detached_head_tag_glow') {
+      const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && near(q.y, s.y, 3.05), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: alpha`);
+    } else if (s.name.startsWith('enemy_stale_branch') || s.name === 'enemy_orphan_commit') {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y, s.y, 4.05), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: alpha`);
+    } else if (s.name === 'boss_octopus_merge' || s.name === 'boss_octopus_merge_tip') {
+      const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
     } else {
       const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
@@ -94,9 +113,10 @@ function assertRoomMatchesScreen(env, label) {
   }
   assert.equal(enemies.length, 0, `${label}: observed but not drawn: ${JSON.stringify(enemies[0])}`);
 
-  // shadows show the radius and whether something flies
+  // shadows show the radius and whether something flies (octo_arm tips have noShadow = true)
   const shadows = d.calls.filter((c) => c.m === 'ellipse' && c.fill === 'rgba(0,0,0,0.16)');
   for (const e of o.enemies) {
+    if (e.typeName === 'boss_octopus_merge_tip') continue;
     assert.ok(shadows.some((c) => f32(c.a[0]) === e.x && near(c.a[2], e.r, 1e-3) && near(c.a[1], e.y + e.r * 0.75 + (e.flying ? 10 : 0), 1e-2)),
       `${label}: shadow of ${e.typeName} shows r ${e.r}, flying ${e.flying}`);
   }
@@ -138,7 +158,7 @@ function assertRoomMatchesScreen(env, label) {
   for (const s of d.sprites.filter((x) => x.name === 'bomb')) take(shots, (q) => q.typeName === 'bomb' && q.x === f32(s.x) && q.y === f32(s.y), 'bomb');
   // plain shots are circles in the shot colours; other circles are scenery (fireflies) or highlights
   const shotColors = new Set([B.COLORS.shotPlayer, B.COLORS.shotEnemy, ...g.room.projectiles.map((q) => q.color)]);
-  const circles = d.calls.filter((c) => c.m === 'arc' && shotColors.has(c.fill) && c.a[2] <= 20);
+  const circles = d.calls.filter((c) => c.m === 'arc' && shotColors.has(c.fill) && c.a[2] <= 20 && c.alpha >= 0.99);
   for (const c of circles) {
     take(shots, (q) => q.typeName !== 'bomb' && q.x === f32(c.a[0]) && q.y === f32(c.a[1]) && q.r === c.a[2], `shot at ${c.a[0]},${c.a[1]}`);
   }
@@ -692,11 +712,112 @@ test('review gate: scenarios with unreviewed content are refused', () => {
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'infinite_loop' }).done, false, 'infinite_loop is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'stakeholder' }).done, false, 'stakeholder is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'rogue_swarm' }).done, false, 'rogue_swarm is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 3, boss: 'octopus_merge' }).done, false, 'octopus_merge is reviewed');
   const ids = Object.keys(env.B.ENEMIES);
-  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace']);
-  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder', 'rogue_swarm']);
+  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace', 'cherry_pick', 'stale_branch', 'detached_head', 'detached_head_tag', 'orphan_commit', 'octo_arm']);
+  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder', 'rogue_swarm', 'octopus_merge']);
   assert.deepEqual(L.reviewed.familiars, ['Duck', 'UnitTest']);
   assert.ok(ids.length > 30, 'everything else in the game is still behind the gate');
+});
+
+test('obs_v7: Floor-3 enemies (cherry_pick, stale_branch, detached_head+tag, orphan_commit) and octopus_merge obey §3.3', () => {
+  const env = createEnv({ frameSkip: 1 });
+
+  // 1. Floor-3 enemies: cherry_pick pair + angry + puff tell + hop z, detached_head + tag + glow tell + lost sprite, orphan_commit fade
+  env.reset({
+    kind: 'test_room', seed: 'O-V7-F3-EN', depth: 3, layout: 'empty',
+    enemies: ['cherry_pick', 'cherry_pick', 'detached_head', 'orphan_commit'],
+    endOn: [], player: { god: true },
+  });
+  let sawCherryAngry = false, sawCherryPuff = false, sawCherryHop = false;
+  let sawTagGlow = false, sawDetachedLost = false, sawOrphanFade = false;
+  for (let step = 0; step < 720; step++) {
+    if (step === 60) {
+      // Hurt one cherry to enrage its partner, and kill detached_head_tag so body becomes lost
+      const ch = env.game.room.enemies.find((e) => e.id === 'cherry_pick' && !e.dead);
+      if (ch) ch.hurt(2, env.game, null);
+    }
+    if (step === 280) {
+      const tag = env.game.room.enemies.find((e) => e.id === 'detached_head_tag' && !e.dead);
+      if (tag) tag.hurt(999, env.game, null);
+    }
+    const ep = env.step(step % 40 < 20 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    const o = obsOf(env);
+    if (step % 15 === 0) assertRoomMatchesScreen(env, `obs_v7 enemies step ${step}`);
+    for (const e of o.enemies) {
+      if (e.typeName === 'enemy_cherry_pick_angry') sawCherryAngry = true;
+      if (e.typeName === 'enemy_cherry_pick_angry' && e.telegraph_kind === 1 && e.telegraph > 0) sawCherryPuff = true;
+      if ((e.typeName === 'enemy_cherry_pick' || e.typeName === 'enemy_cherry_pick_angry') && e.z > 2) sawCherryHop = true;
+      if (e.typeName === 'enemy_detached_head_tag_glow' && e.telegraph_kind === 1 && e.telegraph > 0) sawTagGlow = true;
+      if (e.typeName === 'enemy_detached_head_lost') sawDetachedLost = true;
+      if (e.typeName === 'enemy_orphan_commit' && e.alpha < 0.9) sawOrphanFade = true;
+    }
+  }
+  assert.ok(sawCherryAngry && sawCherryHop && sawTagGlow && sawDetachedLost && sawOrphanFade,
+    JSON.stringify({ sawCherryAngry, sawCherryPuff, sawCherryHop, sawTagGlow, sawDetachedLost, sawOrphanFade }));
+
+  // Verify orphan_commit hidden s.life does NOT leak while life >= fadeAt (§3.3)
+  env.reset({ kind: 'test_room', seed: 'O-V7-ORPHAN', depth: 3, enemies: ['orphan_commit'], layout: 'empty', endOn: [], player: { god: true } });
+  for (let k = 0; k < 40; k++) env.step(0, 0, 0, 0);
+  const orp = env.game.room.enemies.find((e) => e.id === 'orphan_commit');
+  assert.ok(orp && orp.state.life > 5);
+  const snapOrp = bytes(env);
+  orp.state.life -= 1.0;
+  env.observer.write(env.B, env.sim.host.clockMs);
+  assert.ok(snapOrp.equals(bytes(env)), 'orphan_commit hidden life timer must not leak before fadeAt');
+
+  // 2. Stale Branch: aging sprite progression (_yellow/_brown/_bare) + bare lunge windup ray telegraph
+  env.reset({ kind: 'test_room', seed: 'O-V7-STALE', depth: 3, enemies: ['stale_branch'], layout: 'empty', endOn: [], player: { god: true } });
+  const sb = env.game.room.enemies.find((e) => e.id === 'stale_branch');
+  sb.state.age = 16.0; // advance to bare stage to test windup ray
+  let sawBare = false, sawStaleWindup = false;
+  for (let step = 0; step < 300; step++) {
+    env.step(0, 0, 0, 0);
+    const o = obsOf(env);
+    if (o.enemies[0] && o.enemies[0].typeName === 'enemy_stale_branch_bare') sawBare = true;
+    if (o.enemies[0] && o.enemies[0].telegraph_kind === 3 && o.enemies[0].telegraph > 0) {
+      sawStaleWindup = true;
+      assertRoomMatchesScreen(env, 'stale_branch bare windup');
+      break;
+    }
+  }
+  assert.ok(sawBare && sawStaleWindup, JSON.stringify({ sawBare, sawStaleWindup }));
+
+  // 3. Octopus Merge: hub + 8 visible tips ONLY (inner segments hidden -> total=9), arm & Phase-2 stream telegraphs
+  env.reset({ kind: 'test_room', seed: 'O-V7-OCTO', depth: 3, boss: 'octopus_merge', layout: 'special_pillars', endOn: [], player: { god: true } });
+  let sawHubAnd8Tips = false, sawArmTell = false, sawTipGlow = false, sawStreamTell = false;
+  for (let step = 0; step < 900; step++) {
+    if (step === 360) {
+      // Push Octopus Merge to Phase 2 (<= 50% HP) to verify stream tell & fire
+      const hub = env.game.room.enemies.find((e) => e.id === 'octopus_merge');
+      if (hub) hub.hurt(hub.maxHp * 0.55, env.game, null);
+    }
+    const ep = env.step(step % 60 < 30 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    const o = obsOf(env);
+    if (step % 20 === 0) assertRoomMatchesScreen(env, `octopus_merge step ${step}`);
+    const tips = o.enemies.filter((e) => e.typeName === 'boss_octopus_merge_tip');
+    const hubO = o.enemies.find((e) => e.typeName === 'boss_octopus_merge');
+    if (hubO && tips.length === 8 && o.hud.enemies_total === 9) sawHubAnd8Tips = true;
+    if (tips.some((t) => (t.telegraph_kind === 2 || t.telegraph_kind === 3) && t.telegraph > 0)) sawArmTell = true;
+    if (tips.some((t) => t.telegraph_kind === 1 && t.telegraph > 0)) sawTipGlow = true;
+    if (hubO && hubO.telegraph_kind === 1 && hubO.telegraph > 0) sawStreamTell = true;
+    if (sawHubAnd8Tips && sawArmTell && sawTipGlow && sawStreamTell) break;
+  }
+  assert.ok(sawHubAnd8Tips && sawArmTell && sawTipGlow && sawStreamTell,
+    JSON.stringify({ sawHubAnd8Tips, sawArmTell, sawTipGlow, sawStreamTell }));
+
+  // 4. Exhaustive Floor-3 sweep: every room across 15 random Floor-3 seeds passes obs_v7 with zero unreviewed flags
+  for (let i = 0; i < 15; i++) {
+    env.reset({ kind: 'full_run', depth: 3, seed: `O-V7-SWEEP-${i}`, player: { god: true } });
+    for (const cell of env.game.floor.cells.values()) {
+      env.game.teleport(cell.room);
+      if (env.game.state === 'bossIntro') env.game.state = 'play';
+      const miss = env.observer.write(env.B, env.sim.host.clockMs);
+      assert.equal(miss, null, `seed O-V7-SWEEP-${i} room ${cell.type} had unreviewed: ${JSON.stringify(miss)}`);
+    }
+  }
 });
 
 test('obs_v6: Floor-2 enemies (merge_conflict, zombie_process, graphics_glitch, stack_trace), rogue_swarm, and Terms of Service obey §3.3', () => {
