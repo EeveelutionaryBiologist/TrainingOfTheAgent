@@ -522,16 +522,16 @@ class Hippocampus:
         prev_x, prev_y = self._prev_xy
         dx = px - prev_x
         dy = py - prev_y
-        # Strict wall-to-wall door crossing checks (prevents Warp Pipe jumps like x: 832 -> 480 from
-        # being misclassified as a right-door step!).
-        if prev_x < 220.0 and px > 740.0 and abs(py - 288.0) < 120.0:
-            return (-1, 0), False   # walked through left door -> spawned at right door
-        if prev_x > 740.0 and px < 220.0 and abs(py - 288.0) < 120.0:
-            return (1, 0), False    # walked through right door -> spawned at left door
-        if prev_y < 200.0 and py > 376.0 and abs(px - 480.0) < 130.0:
-            return (0, -1), False   # walked through up door -> spawned at down door
-        if prev_y > 376.0 and py < 200.0 and abs(px - 480.0) < 130.0:
-            return (0, 1), False    # walked through down door -> spawned at up door
+        # Strict wall-to-wall door crossing checks on BOTH entry and exit coordinates (prevents corner
+        # Warp Pipe jumps like (800, 160) -> (480, 416) from being misclassified as an up-door step!).
+        if prev_x < 190.0 and px > 770.0 and abs(prev_y - 288.0) < 105.0 and abs(py - 288.0) < 105.0:
+            return (-1, 0), False   # walked through left door -> spawned at right door (~874, 288)
+        if prev_x > 770.0 and px < 190.0 and abs(prev_y - 288.0) < 105.0 and abs(py - 288.0) < 105.0:
+            return (1, 0), False    # walked through right door -> spawned at left door (~86, 288)
+        if prev_y < 160.0 and py > 430.0 and abs(prev_x - 480.0) < 105.0 and abs(px - 480.0) < 105.0:
+            return (0, -1), False   # walked through up door -> spawned at down door (~480, 490)
+        if prev_y > 416.0 and py < 150.0 and abs(prev_x - 480.0) < 105.0 and abs(px - 480.0) < 105.0:
+            return (0, 1), False    # walked through down door -> spawned at up door (~480, 86)
         if fresh or abs(dx) > 280.0 or abs(dy) > 220.0:
             # Non-wall-to-wall jump (e.g. Warp Pipe) -> relocalize via fair 7x5 minimap!
             return None, True
@@ -899,17 +899,25 @@ class Hippocampus:
             prev_room = self.current_room
             if step is not None:
                 cand_room = (prev_room[0] + step[0], prev_room[1] + step[1])
-                # Guard against rare coordinate desync: if cand_room was visited and its doors contradict live doors,
-                # relocalize via the fair 7x5 minimap instead of corrupting the floor graph!
+                # Guard against rare coordinate desync: if cand_room's known doors or minimap icon
+                # contradict the live room, relocalize via the fair 7x5 minimap instead of corrupting memory!
                 cand_rm = self.rooms.get(cand_room)
-                if cand_rm is not None and cand_rm.doors:
-                    live_present = {d for d, info in doors.items() if info.get("present")}
-                    mem_present = {d for d, info in cand_rm.doors.items() if info.get("present")}
-                    if live_present != mem_present:
-                        mm = obs["minimap"] if (hud[H_MINIMAP_VIS] > 0.5 and "minimap" in obs) else None
-                        reloc = self._relocalize_from_minimap(mm, doors)
-                        if reloc is not None:
-                            cand_room = reloc
+                desync = False
+                if cand_rm is not None:
+                    if cand_rm.doors:
+                        live_present = {d for d, info in doors.items() if info.get("present")}
+                        mem_present = {d for d, info in cand_rm.doors.items() if info.get("present")}
+                        if live_present != mem_present:
+                            desync = True
+                    if not desync and cand_rm.icon and hud[H_MINIMAP_VIS] > 0.5 and "minimap" in obs:
+                        live_icon = _vocab_lookup(self.vocab["map_icons"], int(obs["minimap"][MAP_CENTER_R, MAP_CENTER_C, M_ICON]))
+                        if live_icon != cand_rm.icon:
+                            desync = True
+                if desync:
+                    mm = obs["minimap"] if (hud[H_MINIMAP_VIS] > 0.5 and "minimap" in obs) else None
+                    reloc = self._relocalize_from_minimap(mm, doors)
+                    if reloc is not None:
+                        cand_room = reloc
                 self.current_room = cand_room
                 self._damage_in_room = 0.0
                 self._stalled_in_room.clear()

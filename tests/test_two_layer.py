@@ -841,6 +841,42 @@ def test_obs_v6_warm_start_pipe_avoidance_and_terms_handling():
     dec_u2 = cortex_u.plan(hip_u.snapshot(), WakeTrigger.INTENT_COMPLETED)
     assert dec_u2.intent.door_dir == "right"
 
+    # 5. Boss-room loose heart pickup is collected BEFORE jumping into the trapdoor when hurt
+    trap_id = vocab6["sprites"].index("trapdoor") + 1
+    heart_id = vocab6["sprites"].index("pickup_heart") + 1
+    o_boss = {k: v.copy() for k, v in o.items()}
+    o_boss["player"][9] = 2.0  # low HP (2/6)
+    o_boss["pickups"][:] = 0.0; o_boss["pickup_mask"][:] = 0
+    o_boss["pickups"][0, 0] = float(trap_id); o_boss["pickups"][0, 1] = 480.0; o_boss["pickups"][0, 2] = 352.0
+    o_boss["pickups"][1, 0] = float(heart_id); o_boss["pickups"][1, 1] = 416.0; o_boss["pickups"][1, 2] = 288.0
+    o_boss["pickup_mask"][0] = 1; o_boss["pickup_mask"][1] = 1
+    hip_b = Hippocampus(vocab6, decisions_per_sec=15.0)
+    t_b = hip_b.observe(o_boss)
+    dec_b = AlgorithmicCortex(bomb_secret_walls=False).plan(hip_b.snapshot(), t_b)
+    assert dec_b.intent.target_kind == "pickup" and "pickup_heart" in dec_b.intent.label
+
+    # 6. Corner Warp Pipe (800, 160) -> (480, 416) must relocalize via minimap, NOT fake an up-door step
+    hip_p = Hippocampus(vocab6, decisions_per_sec=15.0)
+    o_p0 = {k: v.copy() for k, v in o.items()}
+    o_p0["pickups"][:] = 0.0; o_p0["pickup_mask"][:] = 0
+    o_p0["doors"][:] = 0
+    o_p0["doors"][0, 0] = 1; o_p0["doors"][0, 1] = 3  # up -> treasure door
+    o_p0["doors"][2, 0] = 1; o_p0["doors"][2, 1] = 1  # down -> normal door
+    o_p0["player"][0] = 800.0; o_p0["player"][1] = 160.0; o_p0["player"][4] = 1.0
+    hip_p.observe(o_p0)
+    assert hip_p.rooms[(0, -1)].icon == "treasure" and hip_p.rooms[(0, -1)].state == "seen"
+    # Pre-seed a known room at (0, 2) with up+right+left doors matching destination
+    hip_p._ensure_room((0, 2)).state = "seen"
+    hip_p.rooms[(0, 2)].links.update({"up": True, "right": True, "left": True})
+    o_p1 = {k: v.copy() for k, v in o_p0.items()}
+    o_p1["doors"][:] = 0
+    for di in (0, 1, 3):
+        o_p1["doors"][di, 0] = 1; o_p1["doors"][di, 1] = 1
+    o_p1["player"][0] = 480.0; o_p1["player"][1] = 416.0; o_p1["player"][4] = 1.0
+    hip_p.observe(o_p1)
+    assert hip_p.rooms[(0, -1)].state == "seen", "Warp Pipe must never falsely mark unvisited up Treasure Room visited"
+    assert hip_p.current_room == (0, 2)
+
 
 def test_goal2_floor2_sequential_f1_f2_and_ppo_smoke(tmp_path):
     """Verify FullRun(depth=1, end_depth=2) sequential traversal and Goal2Floor2Task PPO smoke run."""

@@ -279,14 +279,14 @@ class AlgorithmicCortex:
         if pickup_intent is not None and pickup_intent.target_kind == "pedestal":
             return CortexDecision(pickup_intent)
 
-        # 3. Trapdoor visible -> descend immediately!
+        # 3. Useful loose floor pickup in current room (loot boss-room hearts/guardrails/resources BEFORE trapdoor!)
+        if pickup_intent is not None:
+            return CortexDecision(pickup_intent)
+
+        # 4. Trapdoor visible -> descend once room loot is collected!
         trap = self._find_trapdoor(snapshot)
         if trap is not None:
             return CortexDecision(trap)
-
-        # 4. Useful loose floor pickup in current room
-        if pickup_intent is not None:
-            return CortexDecision(pickup_intent)
 
         # 4b. Bomb any visible cracked secret wall in this cleared room when we have Force Pushes
         if self.bomb_secret_walls and int(snapshot.player.get("pushes", 0)) >= self.min_pushes_for_secret:
