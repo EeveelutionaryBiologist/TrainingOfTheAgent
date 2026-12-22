@@ -1,0 +1,16 @@
+{
+  "description": "Floor 2 Legacy Codebase mixed combat room: Merge Conflict, Zombie Process, Graphics Glitch, and Stack Trace in a generated layout (fair obs_v6).",
+  "kind": "test_room",
+  "depth": 2,
+  "layout": "generated",
+  "enemies": [
+    "merge_conflict",
+    "zombie_process",
+    "graphics_glitch",
+    "stack_trace"
+  ],
+  "endOn": [
+    "room_clear"
+  ],
+  "maxPlayFrames": 3600
+}

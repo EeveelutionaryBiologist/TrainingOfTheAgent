@@ -1,0 +1,9 @@
+{
+  "description": "A normal run starting on floor 2 (Legacy Codebase) that ends when the player takes floor 2's trapdoor, or after 12.5 minutes (fair obs_v6).",
+  "kind": "full_run",
+  "depth": 2,
+  "endOn": [
+    "floor_exit"
+  ],
+  "maxPlayFrames": 45000
+}

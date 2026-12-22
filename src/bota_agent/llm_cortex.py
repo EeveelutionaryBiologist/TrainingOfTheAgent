@@ -410,6 +410,11 @@ def _pickup_block_reason(pk: Mapping[str, Any], snapshot: HippocampusSnapshot) -
     ptype = str(pk.get("type", ""))
     if ptype == "pedestal" and pk.get("item_kind") in (None, "", "empty"):
         return "pedestal is EMPTY"
+    if ptype == "pedestal" and pk.get("terms"):
+        hearts_vis = bool(snapshot.player.get("hearts_visible", True))
+        hp = float(snapshot.player.get("health", 0.0))
+        if hearts_vis and hp <= 2.0:
+            return f"TERMS declined (costs 1 full heart, have {hp:g} half-hearts)"
     if ptype == "pickup_chest_open":
         return "chest is already OPEN"
     price = int(pk.get("price", 0) or 0)
@@ -480,7 +485,15 @@ def _summarize_pickups(snapshot: HippocampusSnapshot) -> str:
         tile_s = f" @ tile ({tile[0]},{tile[1]})" if tile else ""
         price = int(pk.get("price", 0) or 0)
         blocked = _pickup_block_reason(pk, snapshot)
-        status = f"NOT COLLECTIBLE: {blocked}" if blocked else ("FREE" if price == 0 else f"SHOP {price}c (affordable)")
+        if blocked:
+            status = f"NOT COLLECTIBLE: {blocked}"
+        elif pk.get("terms"):
+            if pk.get("terms_clause"):
+                status = f"TERMS §{pk['terms_clause']} (costs 1 heart + {pk.get('terms_fx', 'clause')}, read={int(round(100*float(pk.get('terms_read', 0))))}%)"
+            else:
+                status = "TERMS (costs 1 heart + fine print; approach to read)"
+        else:
+            status = "FREE" if price == 0 else f"SHOP {price}c (affordable)"
         if ptype == "pedestal" and pk.get("item_kind") not in (None, "", "empty"):
             nm = pk.get("item_name") or pk.get("item_id") or "item"
             tag = f" — {pk['item_tagline']!r}" if pk.get("item_tagline") else ""

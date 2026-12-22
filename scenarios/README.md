@@ -80,29 +80,33 @@ Notes, not part of the scenario (`load_scenario` drops them):
 
 | scenario | kind | observation | what it sets up, and the pattern it shows |
 |---|---|---|---|
-| [`boss_infinite_loop`](boss_infinite_loop.json) | test_room | v5 | The Infinite Loop, floor 2's worm boss, in special_pillars; ends when it is beaten. Pattern: unseen boss carryover (reviewed in v4). |
-| [`boss_monolith`](boss_monolith.json) | test_room | v5 | The Monolith, floor 1's boss, in an open arena; ends when it is beaten. Pattern: boss room (reviewed in v3). |
-| [`boss_stakeholder`](boss_stakeholder.json) | test_room | v5 | The Stakeholder, floor 1's second boss, in special_pillars; ends when it is beaten. Pattern: boss room (reviewed in v5). |
-| [`bug_swarm`](bug_swarm.json) | test_room | v5 | Five Bugs around four rocks. Pattern: one enemy id with a count, a layout id from the game. |
-| [`custom_arena`](custom_arena.json) | test_room | v5 | A hand-drawn room with pits, spikes and rocks, and four spawn points. Pattern: your own layout rows. |
-| [`deep_floor_left`](deep_floor_left.json) | test_room | v5 | Three Bugs on floor 4, entered through the start room's left door. Pattern: depth and door (a seed without a usable left door is skipped for another). |
+| [`boss_infinite_loop`](boss_infinite_loop.json) | test_room | v6 | The Infinite Loop, floor 2's worm boss, in special_pillars; ends when it is beaten. Pattern: unseen boss carryover (reviewed in v4). |
+| [`boss_monolith`](boss_monolith.json) | test_room | v6 | The Monolith, floor 1's boss, in an open arena; ends when it is beaten. Pattern: boss room (reviewed in v3). |
+| [`boss_rogue_swarm`](boss_rogue_swarm.json) | test_room | v6 | Rogue Agent Swarm boss fight on floor 2 in special_pillars (fair obs_v6). |
+| [`boss_stakeholder`](boss_stakeholder.json) | test_room | v6 | The Stakeholder, floor 1's second boss, in special_pillars; ends when it is beaten. Pattern: boss room (reviewed in v5). |
+| [`bug_swarm`](bug_swarm.json) | test_room | v6 | Five Bugs around four rocks. Pattern: one enemy id with a count, a layout id from the game. |
+| [`custom_arena`](custom_arena.json) | test_room | v6 | A hand-drawn room with pits, spikes and rocks, and four spawn points. Pattern: your own layout rows. |
+| [`deep_floor_left`](deep_floor_left.json) | test_room | v6 | Three Bugs on floor 4, entered through the start room's left door. Pattern: depth and door (a seed without a usable left door is skipped for another). |
 | [`explore_god`](explore_god.json) | full_run | `none` | A run from floor 2 in god mode with ten Force Pushes: explore, open secret rooms, nothing can kill you. Pattern: full run, start depth, god mode; needs obs="none". |
-| [`floor2_unseen`](floor2_unseen.json) | test_room | v5 | Three unseen floor-2 enemies (Race Condition, Jira Ticket, Deprecation Warning) in a generated Legacy Codebase room. Pattern: zero-shot carryover room (reviewed in v4). |
-| [`full_run_floor1`](full_run_floor1.json) | full_run | v5 | A normal run that ends when the player takes floor 1's trapdoor, or after 10 minutes. Pattern: full run with an end condition (fair obs_v5). |
-| [`generated_room`](generated_room.json) | test_room | v5 | A Bug and a Memory Leak in whatever room the floor rolled, props included. Pattern: layout "generated". |
-| [`half_heart`](half_heart.json) | test_room | v5 | Two Null Pointers against a player on half a heart: one touch ends it. Pattern: player health (in half hearts). |
-| [`loadout`](loadout.json) | test_room | v5 | Two Memory Leaks against a player with three items, credits and Force Pushes. Pattern: player items (passive and active) and resources. |
-| [`mixed_room`](mixed_room.json) | test_room | v5 | A Memory Leak, two Null Pointers and a Bug between pillars. Pattern: plain ids and counts mixed in one list. |
-| [`ranged_enemies`](ranged_enemies.json) | test_room | v5 | A Flaky Test and Spaghetti Code on floor 2, which shoot back. Pattern: ranged enemies (reviewed in v3). |
+| [`floor2_mixed`](floor2_mixed.json) | test_room | v6 | Floor 2 Legacy Codebase mixed combat room: Merge Conflict, Zombie Process, Graphics Glitch, and Stack Trace in a generated layout (fair obs_v6). |
+| [`floor2_unseen`](floor2_unseen.json) | test_room | v6 | Three unseen floor-2 enemies (Race Condition, Jira Ticket, Deprecation Warning) in a generated Legacy Codebase room. Pattern: zero-shot carryover room (reviewed in v4). |
+| [`full_run_f1_f2`](full_run_f1_f2.json) | full_run | v6 | Sequential multi-floor run starting on floor 1 and ending when the player takes floor 2's trapdoor, or after 20 minutes (fair obs_v6). |
+| [`full_run_floor1`](full_run_floor1.json) | full_run | v6 | A normal run that ends when the player takes floor 1's trapdoor, or after 10 minutes. Pattern: full run with an end condition (fair obs_v5). |
+| [`full_run_floor2`](full_run_floor2.json) | full_run | v6 | A normal run starting on floor 2 (Legacy Codebase) that ends when the player takes floor 2's trapdoor, or after 12.5 minutes (fair obs_v6). |
+| [`generated_room`](generated_room.json) | test_room | v6 | A Bug and a Memory Leak in whatever room the floor rolled, props included. Pattern: layout "generated". |
+| [`half_heart`](half_heart.json) | test_room | v6 | Two Null Pointers against a player on half a heart: one touch ends it. Pattern: player health (in half hearts). |
+| [`loadout`](loadout.json) | test_room | v6 | Two Memory Leaks against a player with three items, credits and Force Pushes. Pattern: player items (passive and active) and resources. |
+| [`mixed_room`](mixed_room.json) | test_room | v6 | A Memory Leak, two Null Pointers and a Bug between pillars. Pattern: plain ids and counts mixed in one list. |
+| [`ranged_enemies`](ranged_enemies.json) | test_room | v6 | A Flaky Test and Spaghetti Code on floor 2, which shoot back. Pattern: ranged enemies (reviewed in v3). |
 | [`single_boss`](single_boss.json) | test_room | `none` | One Dangling Pointer in an empty room on floor 6; needs obs="none". Ends when the room is cleared, on death, or after 60 s of play. |
-| [`single_bug`](single_bug.json) | test_room | v5 | One Bug in an empty room on floor 1. Ends when the room is cleared, on death, or after 60 s of play. |
-| [`survive_chasers`](survive_chasers.json) | test_room | v5 | Three Null Pointers for 30 s; clearing the room does not end the episode. Pattern: endOn [] for a pure survival task with a time limit. |
+| [`single_bug`](single_bug.json) | test_room | v6 | One Bug in an empty room on floor 1. Ends when the room is cleared, on death, or after 60 s of play. |
+| [`survive_chasers`](survive_chasers.json) | test_room | v6 | Three Null Pointers for 30 s; clearing the room does not end the episode. Pattern: endOn [] for a pure survival task with a time limit. |
 
 "observation" `none`: uses content the fair observation has not reviewed yet; run it with `obs="none"`.
 
 ## Valid ids
 
-Read from the pinned game v1.0 (cc5cba4) and observation v5. "v5" says whether the content may appear while the fair observation is on (the default): ✓ = reviewed. Everything else needs `obs="none"` until its view is reviewed (docs/observation-spec.md).
+Read from the pinned game v1.0 (cc5cba4) and observation v6. "v6" says whether the content may appear while the fair observation is on (the default): ✓ = reviewed. Everything else needs `obs="none"` until its view is reviewed (docs/observation-spec.md).
 
 ### Floors (`depth`)
 
@@ -124,7 +128,7 @@ Depths from 12 on repeat the eleven floors, named with a numeral (depth 12: "The
 
 ### Enemies (`enemies`), 50
 
-| id | name | floors | behaviour | HP | tags | v5 |
+| id | name | floors | behaviour | HP | tags | v6 |
 |---|---|---|---|---|---|---|
 | `bug` | Bug | 1–7 | wander | 8 | melee | ✓ |
 | `hallucination` | Hallucination | 1+ | mimic | 6 | fly | ✓ |
@@ -132,13 +136,13 @@ Depths from 12 on repeat the eleven floors, named with a numeral (depth 12: "The
 | `null_pointer` | Null Pointer | 1–9 | fly_chase | 5 | fly, melee | ✓ |
 | `deprecation_warning` | Deprecation Warning | 2+ | orbit | 12 | fly, ranged | ✓ |
 | `flaky_test` | Flaky Test | 2+ | blink | 10 | ranged | ✓ |
-| `graphics_glitch` | Graphics Glitch | 2+ | glitch | 10 | melee | – |
+| `graphics_glitch` | Graphics Glitch | 2+ | glitch | 10 | melee | ✓ |
 | `jira_ticket` | Jira Ticket | 2+ | turret | 18 | ranged, turret | ✓ |
-| `merge_conflict` | Merge Conflict | 2+ | charge | 18 | charge | – |
+| `merge_conflict` | Merge Conflict | 2+ | charge | 18 | charge | ✓ |
 | `race_condition` | Race Condition | 2+ | zigzag | 6 | melee | ✓ |
 | `spaghetti_code` | Spaghetti Code | 2+ | shooter | 14 | ranged | ✓ |
-| `stack_trace` | Stack Trace | 2+ | stack_trace | 14 | ranged, melee | – |
-| `zombie_process` | Zombie Process | 2+ | revive | 14 | melee | – |
+| `stack_trace` | Stack Trace | 2+ | stack_trace | 14 | ranged, melee | ✓ |
+| `zombie_process` | Zombie Process | 2+ | revive | 14 | melee | ✓ |
 | `cherry_pick` | Cherry-Pick | 3+ | cherry | 7 | melee | – |
 | `detached_head` | Detached HEAD | 3+ | detached_body | 12 | melee | – |
 | `orphan_commit` | Orphan Commit | 3+ | orphan | 6 |  | – |
@@ -181,12 +185,12 @@ Depths from 12 on repeat the eleven floors, named with a numeral (depth 12: "The
 
 ### Bosses (`boss`), 14
 
-| id | name | floors | HP | v5 |
+| id | name | floors | HP | v6 |
 |---|---|---|---|---|
 | `monolith` | The Monolith | 1–6 | 360 | ✓ |
 | `stakeholder` | The Stakeholder | 1–6 | 250 | ✓ |
 | `infinite_loop` | The Infinite Loop | 2–7 | 300 | ✓ |
-| `rogue_swarm` | Rogue Agent Swarm | 2–6 | 80 | – |
+| `rogue_swarm` | Rogue Agent Swarm | 2–6 | 80 | ✓ |
 | `octopus_merge` | Octopus Merge | 3+ | 300 | – |
 | `friday_deploy` | Friday Deploy | 4–7 | 240 | – |
 | `memory_hog` | The Memory Hog | 4–9 | 300 | – |
@@ -202,7 +206,7 @@ A boss room needs a layout tagged `special` (the default `empty` is one).
 
 ### Passive items (`player.items`), 50
 
-| id | name | tagline | found in | v5 |
+| id | name | tagline | found in | v6 |
 |---|---|---|---|---|
 | `benchmark_overfitting` | Benchmark Overfitting | Damage way up vs bosses | treasure, boss | ✓ |
 | `blockchain` | Blockchain | Revolutionary | shop, secret | ✓ |
@@ -257,7 +261,7 @@ A boss room needs a layout tagged `special` (the default `empty` is one).
 
 ### Active items (`player.items`), 5
 
-| id | name | tagline | charge | found in | v5 |
+| id | name | tagline | charge | found in | v6 |
 |---|---|---|---|---|---|
 | `compact` | /compact | Heal 2 hearts | 6 | treasure, shop | ✓ |
 | `ctrl_z` | Ctrl+Z | Undo damage | 3 | treasure, shop, secret | ✓ |

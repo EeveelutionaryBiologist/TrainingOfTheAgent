@@ -51,8 +51,25 @@ from .model import (
     load_obs_vocab,
 )
 
-# `obs_v5` pickups (16 x 11) column indices
+# `obs_v6` pickups (16 x 14) column indices (backwards-compatible with 11-col obs_v5)
 K_TYPE, K_X, K_Y, K_VX, K_VY, K_FRESH, K_R, K_ALPHA, K_PRICE, K_ITEM_KIND, K_ITEM_ID = range(11)
+K_TERMS_MARKED, K_TERMS_CLAUSE, K_TERMS_READ = 11, 12, 13
+
+# Static visible UI effect text for each Terms of Service clause (`src/data/text.js` TERMS_CLAUSES, §3.3 fair).
+TERMS_CLAUSE_FX: dict[str, str] = {
+    "4.2": "Speed -0.1",
+    "7.1": "Damage -0.3",
+    "9.3": "Shot speed -0.1",
+    "12.8": "Luck -1",
+    "15.4": "Fire delay +0.03 s",
+    "18.6": "Range -40",
+    "2.1": "No measurable effect",
+    "3.7": "No measurable effect",
+    "11.2": "No measurable effect",
+    "14.9": "No measurable effect",
+    "21.5": "No measurable effect",
+    "30.0": "No measurable effect",
+}
 
 # `obs_v5` doors (4 x 5) column indices & order
 DOOR_DIRS = ("up", "right", "down", "left")
@@ -79,7 +96,7 @@ ROOM_ASCII_LEGEND = (
     "D=open_door L=locked_door X=closed_door S=cracked_secret_wall p=prop C=cactus "
     "@=player E=enemy T=trapdoor *=pedestal $=pickup"
 )
-FLOOR_ASCII_LEGEND = "@=current B=boss T=treasure $=shop ?=unvisited .=cleared !=uncleared"
+FLOOR_ASCII_LEGEND = "@=current B=boss T=treasure $=shop %=terms ?=unvisited .=cleared !=uncleared"
 
 
 def px_to_tile(x: float, y: float) -> tuple[int, int]:
@@ -189,6 +206,8 @@ def render_floor_ascii(
             return "T"
         if rm.icon == "shop":
             return "$"
+        if rm.icon == "terms":
+            return "%"
         if rm.state == "seen":
             return "?"
         return "." if rm.cleared else "!"
@@ -432,7 +451,7 @@ class Hippocampus:
         max_history: int = 10,
         max_notes_chars: int = 512,
     ):
-        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v5")
+        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v6")
         self.item_catalog: dict[str, dict[str, Any]] = (
             {str(k): dict(v) for k, v in item_catalog.items()}
             if item_catalog is not None
@@ -597,8 +616,10 @@ class Hippocampus:
         sprites = self.vocab["sprites"]
         passives = self.vocab["passive_items"]
         actives = self.vocab["active_items"]
+        terms_clauses = self.vocab.get("terms_clauses", ())
         out: list[dict[str, Any]] = []
         has_ped_cols = pickups_arr.shape[-1] >= 11
+        has_terms_cols = pickups_arr.shape[-1] >= 14
         for i in range(len(pickup_mask)):
             if not pickup_mask[i]:
                 continue
@@ -634,6 +655,15 @@ class Hippocampus:
                         entry["item_desc"] = card["desc"]
                     if "max_charge" in card:
                         entry["item_max_charge"] = card["max_charge"]
+                    if has_terms_cols and float(row[K_TERMS_MARKED]) > 0.5:
+                        entry["terms"] = True
+                        cl_id = int(round(float(row[K_TERMS_CLAUSE])))
+                        if cl_id > 0:
+                            sec = _vocab_lookup(terms_clauses, cl_id)
+                            if sec:
+                                entry["terms_clause"] = sec
+                                entry["terms_fx"] = TERMS_CLAUSE_FX.get(sec, "")
+                            entry["terms_read"] = round(float(row[K_TERMS_READ]), 2)
                 elif t_name == "pedestal":
                     entry["item_kind"] = "empty"
             out.append(entry)

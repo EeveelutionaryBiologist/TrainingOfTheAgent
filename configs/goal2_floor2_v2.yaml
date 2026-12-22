@@ -1,0 +1,88 @@
+# Goal 2 Stage 2 — Floor 2 Mastery & Infinite Loop Polish (`obs_v6`, `goal_dim = 10`).
+# Continues from `checkpoints/goal2_v1_obs_v6.pt` (which broke through to 30% Infinite Loop,
+# 100% Rogue Swarm, 81.5% Floor 1, 31.5% Floor 2, 27.5% F1->F2, and ~89% CLEAN BOMB_POINT).
+# Uses a calm low-entropy schedule (`ent_coef: 0.003 -> 0.001`, no initial entropy spike) and
+# concentrates 36% on Infinite Loop + 24% on Floor-2 combat to push Floor-2 and F1->F2 clears high.
+#
+# Run from TrainingOfTheAgent/:
+#   uv run bota-agent train --config configs/goal2_floor2_v2.yaml
+
+name: goal2_floor2_v2
+task: goal2_floor2
+init: checkpoints/goal2_v1_obs_v6.pt
+seed: 19
+
+task_kwargs:
+  # [f1_rehearsal, f2_combat, infinite_loop, infinite_loop_scaffold, rogue_swarm, rogue_swarm_scaffold, nav, bomb_point]
+  weights: [0.14, 0.24, 0.28, 0.08, 0.04, 0.00, 0.14, 0.08]
+  boss_scaffold_dps: true
+  randomize_door: true
+  nav_potential: 2.5
+  waypoint_bonus: 2.0
+  door_exit_bonus: 3.5
+  door_prob: 0.65
+  nav_push_penalty: 1.5
+  low_hp_prob: 0.50
+  active_item_prob: 0.30
+  passive_item_prob: 0.20
+  danger_close_px: 88.0
+  danger_close_penalty: 0.015
+  maze_nav_prob: 0.65
+  boss_waypoint_prob: 0.45
+  nav_randomize_state: true
+  goal_grid_mode: geodesic
+  bomb_wall_prob: 0.55
+  bomb_plant_bonus: 3.0
+  bomb_clean_bonus: 3.5
+  bomb_bad_penalty: 2.5
+  bomb_retreat_potential: 1.5
+  bomb_max_play_frames: 1200
+
+model:
+  core: gru
+  goal_dim: 10
+  use_goal_grid: true
+  goal_grid_mode: geodesic
+  room_clock: true
+  reset_hidden_on_room: true
+
+reward:
+  version: 5
+  gamma: 0.996
+  hp_potential: 1.0
+  boss_hp_potential: 4.0
+  clear_bonus: 3.0
+  clean_hp_bonus: 2.4
+  hitless_bonus: 1.2
+  damage_taken_penalty: 1.1
+  denied_penalty: 0.015
+  death_penalty: 4.0
+  timeout_penalty: 3.0
+
+ppo:
+  envs: 112
+  workers: 14
+  frame_skip: 4
+  total_decisions: 4000000
+  rollout_steps: 128
+  seq_len: 32
+  epochs: 4
+  minibatches: 8
+  gamma: 0.996
+  gae_lambda: 0.95
+  lr: 8.0e-5
+  lr_end: 1.5e-5
+  ent_coef: 0.003
+  ent_coef_end: 0.001
+  save_every: 56
+  eval_every: 56
+  eval_episodes: 60
+  eval_final_episodes: 200
+  eval_record: 10
+  eval_suites:
+    - boss_infinite_loop
+    - boss_rogue_swarm
+    - floor2_mixed
+    - full_run_floor2
+    - full_run_floor1
+    - full_run_f1_f2

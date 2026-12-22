@@ -1,11 +1,14 @@
-# Observation spec, version 5
+# Observation spec, version 6
 
 Status: version 1 built 2026-11-16 and reviewed 2026-11-18; version 2 carried out that review; version 3 (2026-12-10)
 adds reviewed views for `flaky_test`, `spaghetti_code`, `microservice`, and `monolith`; version 4 (2026-12-13) adds
 Floor-2 carryover entities (`race_condition`, `jira_ticket`, `deprecation_warning`) and `infinite_loop` + `loop_segment`;
 version 5 (2026-12-13) completes **100% of Floor 1** by adding `hallucination` (disguised as its pickup until revealed),
-`stakeholder`, non-Terms `Pedestal` (with visible item & price columns), and familiars (`Duck`, `UnitTest`).
-Code: `js/core/observe.js`. Frozen layout: `schema/obs_v5.json` (`obs_v1.json`–`obs_v4.json` are kept as records).
+`stakeholder`, non-Terms `Pedestal` (with visible item & price columns), and familiars (`Duck`, `UnitTest`);
+version 6 (2026-12-21) completes **100% of Floor 2 (Legacy Codebase)** by adding `merge_conflict`, `zombie_process`,
+`graphics_glitch`, `stack_trace`, `rogue_swarm` (`boss_rogue_agent_a..d`), and Terms of Service (`Pedestal.terms` +
+`TermsNotice`, 12 clauses in `vocab.terms_clauses`).
+Code: `js/core/observe.js`. Frozen layout: `schema/obs_v6.json` (`obs_v1.json`–`obs_v5.json` are kept as records).
 Tests: `js/test/observe.test.js` (what it may contain), `tests/test_observation.py` (transport).
 
 ## The rule and how it is enforced
@@ -39,7 +42,7 @@ hearts. Type indices start at 1; 0 means none. Nothing is normalised; that is th
 | `hud` | 11 | floor number, clock, boss bar, list totals |
 | `enemies`, `enemy_mask` | 32 × 20, 32 | visible enemies & reviewed bosses, nearest first |
 | `shots`, `shot_mask` | 96 × 8, 96 | projectiles of both sides and bombs, nearest first |
-| `pickups`, `pickup_mask` | 16 × 11, 16 | things on the floor (pickups, pedestals, trapdoor, pipe, disguised mimics), nearest first |
+| `pickups`, `pickup_mask` | 16 × 14, 16 | things on the floor (pickups, pedestals incl. Terms, trapdoor, pipe, disguised mimics), nearest first |
 | `familiars`, `familiar_mask` | 16 × 8, 16 | active familiars (`Duck`, `UnitTest`), nearest first |
 | `tiles` | 9 × 15 | tile class as drawn |
 | `tile_prop`, `tile_damaged` | 9 × 15 each | kind of destructible prop on a tile, and whether it shows damage |
@@ -47,7 +50,7 @@ hearts. Type indices start at 1; 0 means none. Nothing is normalised; that is th
 | `minimap` | 5 × 7 × 8 | the minimap window around the current room |
 | `items`, `item_mask` | 64, 64 | passive items held, in pickup order |
 
-8,004 bytes per environment. Lists are sorted by distance to the player's sprite, then by position. Above a cap
+8,196 bytes per environment. Lists are sorted by distance to the player's sprite, then by position. Above a cap
 the nearest are kept and `hud.*_total` reports how many are on screen.
 
 ### `player`
@@ -117,6 +120,9 @@ An enemy with neither a visible sprite nor a shadow is not listed.
 | `price` | the price tag of a shop pickup or pedestal item, 0 otherwise |
 | `item_kind` | item category floating above a `pedestal` (`vocab.item_kinds`: 0 none/empty, 1 `passive`, 2 `active`) |
 | `item_id` | index into `vocab.passive_items` (when `item_kind == 1`) or `vocab.active_items` (when `item_kind == 2`), 0 otherwise |
+| `terms_marked` | 1 when the pedestal displays the gold Terms of Service ribbon (`q.terms`), 0 otherwise |
+| `terms_clause` | index into `vocab.terms_clauses` (`1..12`) **only while `TermsNotice.fade > 0`** (while standing near the Terms pedestal); exact `0` before the clause banner appears |
+| `terms_read` | read/sign progress in `[0, 1]` drawn by `TermsNotice` while `fade > 0`, else `0` |
 
 ### `familiars`
 
@@ -184,10 +190,15 @@ Only these may appear. Everything else in the game is behind the gate.
 | **Infinite Loop Segment** (`loop_segment`, `worm_segment`, `draw`) | Flying worm body segment (`boss_infinite_loop_segment`); cyan glow while charged (`tellIn < 0 && fireIn >= 0` → `telegraph_kind = windup`, `telegraph = 1 - fireIn / 0.5`). Fades (`alpha *= 0.6`) while intangible/popping after head death; no frost shimmer (`frozen = 0`). Fires perpendicular or X-pattern `shot_enemy` pulses. | Queued `tellIn` before glow starts, pulse pattern (`perp`/`x`), `popIn` timer, proxy multiplier. |
 | **Hallucination** (`hallucination`, `mimic`, `draw`) | **Disguised (`mode == 'disguised'`):** reported *only* in `pickups` as its disguise pickup sprite (`r = pt.r`, `price = 0`), omitted from `enemies` and `hud.enemies_total` — 100% indistinguishable from a real pickup. **Revealed (`reveal`/`chase`):** disappears from `pickups` and appears in `enemies` as `enemy_hallucination` (flying). | Whether a floor pickup is a mimic before reveal, exact reveal distance (`120 px`), remaining `reveal` stun timer. Hit points. |
 | **The Stakeholder** (`stakeholder`, boss `stakeholder`, `draw`) | Floating boss (`flying = 1`), swaps sprite `boss_stakeholder` → `boss_stakeholder_angry` in Phase 2 (`hp ≤ 40%`); `spiralTell` contracting purple ring + `"?"` (`telegraph_kind = ring`, progress `k`); `retarget` stage-0 orange glow (`windup`, progress `k`); `rechange` yellow glow + shake (`windup`, `1`); `fans` `firstTell` `"!"` (`windup`, `1`). Boss bar in `hud`. | Attack queue, remaining fan count, spin angle/direction, waypoint target, held retarget projectiles before stop. |
+| **Merge Conflict** (`merge_conflict`, `charger`, `drawUnder`) | Body + red charge ray (`drawUnder`) during `windup` (`telegraph_kind = target`, `telegraph = 1 - windup / 0.45`, `(tx, ty)` = visible ray endpoint). | Cooldown between charges, remaining `chargeT`/`recoverT`. Hit points. |
+| **Zombie Process** (`zombie_process`, `zombie`, `draw`) | Body; when playing dead, sprite draws at `alpha *= 0.7` and unflipped (`flip = 0`). After reviving, swaps sprite to `enemy_zombie_process_angry`. | Hidden `s.down` / `s.reviveIn` / `s.revived` flags (never exposed directly; only the visual alpha/sprite swap). Hit points. |
+| **Graphics Glitch** (`graphics_glitch`, `glitch`, `drawUnder`) | Body + flickering translucent ghost copies at the destination during teleport `warn` (`telegraph_kind = target`, `telegraph = 1 - warn / 0.55`, `(tx, ty)` = ghost center). Scrambles HUD areas frame-by-frame. | Hidden `tpCd`, `glitchCd`, next HUD area target. Hit points. |
+| **Stack Trace** (`stack_trace`, `tentacle`, `drawUnder`) | Anchor body (`enemy_stack_trace_head`); dotted aim line + target ring during `trace` (`telegraph_kind = target`, `telegraph = 1 - traceT / 0.52`, `(tx, ty)` = target); extended lash tip during `sting`/`hold` (`telegraph_kind = target`, `(tx, ty)` = drawn tip). | Idle cooldown, remaining retract/hold timers, internal bend phase. Hit points. |
+| **The Rogue Swarm** (`rogue_swarm`, boss `rogue_swarm`, `draw`) | 4-member boss group (`boss_rogue_agent_a..d`, flying); flickering `alpha` while dying; formation glow (`telegraph_kind = windup`, progress `k`); solo dash line (`target`, `(tx, ty)` = aim end); solo spiral ring (`ring`, progress `k`). Boss bar in `hud`. | Formation sequence/timers, solo attack queue, member HP split, survivor heal amount. |
 | Projectiles (`Projectile`) | A circle in the side's colour with its radius, or its own sprite. | Damage, remaining range, flags such as homing or piercing (their effect shows only as motion). |
 | Bomb (`Bomb`) | Sprite, blinking; faster in the last 0.6 s. | Exact fuse, damage, blast radius. |
 | Pickups (`Pickup`), all 11 types | Sprite, price tag, the opened chest. | The short delay before a fresh drop can be collected. What a chest holds. |
-| Pedestal (`Pedestal`, non-Terms) | `pedestal` sprite + visible item (`item_kind`, `item_id`) + shop `price` (0 when empty or free). Terms of Service pedestals (`q.terms != null`) remain behind the review gate. | Stored active-item charge on a swapped pedestal, touch/denied cooldowns. |
+| Pedestal (`Pedestal`, incl. Terms of Service) | `pedestal` sprite + visible item (`item_kind`, `item_id`) + shop `price` (0 when empty or free) + `terms_marked` gold ribbon. While `TermsNotice` is visible (`fade > 0`), also exposes `terms_clause` (`1..12`) and `terms_read` (`0..1`). | Stored active-item charge on a swapped pedestal, touch/denied cooldowns, hidden Terms clause before approaching the pedestal (`TermsNotice.fade == 0`). |
 | Trapdoor, Pipe | Sprite; the pipe is half transparent while inactive. | Where a pipe leads. |
 | Props (crate, bush, package, carton, sandcastle) | Sprite on the tile, damaged frame below half health. | Exact hit points. |
 | Familiars (`Duck`, `UnitTest`) | `familiar_duck` / `orbital_test` sprite, position/kinematics, `r`, `flash` (in `familiars` list). | Duck shoot cooldown & quack timer, UnitTest per-enemy hit cooldown map. |
@@ -195,12 +206,12 @@ Only these may appear. Everything else in the game is behind the gate.
 "Body only" means the enemy's behaviour has no drawing code of its own, so everything it shows is what
 `AI.drawBody` and the shadow draw. The observer verifies this against the loaded game.
 
-Not reviewed, therefore refused for now: remaining 38 enemy ids (among them Trojan), 11 further bosses,
-Terms of Service pedestals, shots with sprites of their own.
+Not reviewed, therefore refused for now: remaining 34 enemy ids (among them Trojan), 10 further bosses,
+shots with sprites of their own.
 
 ## The special cases of §3.3
 
-| Case | Status (v5) | Test |
+| Case | Status (v6) | Test |
 |---|---|---|
 | Hallucination | **Reviewed in v5:** while disguised, reported exclusively in `pickups` as its disguise pickup sprite (never in `enemies` or `enemies_total`); moves to `enemies` only once revealed. Cross-checked against renderer. | "obs_v5: hallucination disguise/reveal" |
 | Trojan | Refused by the gate. Its later view must also paint the tile grid as a prop. | "review gate" tests |
@@ -210,7 +221,7 @@ Terms of Service pedestals, shots with sprites of their own.
 | Boss bar | Always, as the HUD draws it. | "boss bar" |
 | Graphics Glitch | The scrambled area (hearts, stats, active item or minimap) is zeroed with its `*_visible` flag at 0 on exactly the frames the HUD scrambles it. In the last second the HUD flickers on its own clock; the values are observed in the gaps, as a human reads them. Cross-checked frame by frame against the HUD's drawing. Without the game clock (`write(B)` with no clock) the area stays masked for the whole glitch. | "Graphics Glitch" |
 | Enemy internals | Not read. | "hidden state does not reach the observation" |
-| Pedestals, Terms of Service | Non-Terms `Pedestal` reviewed in v5 (`pedestal` + visible `item_kind`/`item_id`/`price`); Terms of Service pedestals (`q.terms`) remain refused by the gate. | "obs_v5" & "review gate" tests |
+| Pedestals, Terms of Service | **Reviewed in v6:** `pedestal` + visible `item_kind`/`item_id`/`price` + `terms_marked`; `terms_clause` and `terms_read` stay exact `0` until `TermsNotice.fade > 0`. | "obs_v6: Terms of Service" & "review gate" tests |
 | RNG state, seed, other rooms | Not read. | "hidden state does not reach the observation" |
 | Inventory | The passive items held are observed as a list (`items`), justified by the pickup banner that names each one. Optional for the trainer. | "passive items" |
 

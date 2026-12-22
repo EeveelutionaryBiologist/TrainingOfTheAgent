@@ -59,6 +59,8 @@ def _common(sc: Any, kind: str) -> dict[str, Any]:
         out["seed"] = str(sc.seed)
     if sc.depth != 1:
         out["depth"] = int(sc.depth)
+    if getattr(sc, "end_depth", None) is not None:
+        out["endDepth"] = int(sc.end_depth)
     if sc.player is not None:
         player = sc.player.to_dict() if isinstance(sc.player, Player) else dict(sc.player)
         if player:
@@ -76,6 +78,7 @@ class FullRun:
 
     seed: str | None = None
     depth: int = 1
+    end_depth: int | None = None               # optional floor to finish on when end_on includes "floor_exit"
     player: Player | Mapping[str, Any] | None = None
     end_on: Sequence[str] | None = None        # extra end conditions: "boss_kill", "floor_exit"
     max_play_frames: int = 0                   # time limit in play frames, 0 = none

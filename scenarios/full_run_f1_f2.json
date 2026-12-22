@@ -1,0 +1,10 @@
+{
+  "description": "Sequential multi-floor run starting on floor 1 and ending when the player takes floor 2's trapdoor, or after 20 minutes (fair obs_v6).",
+  "kind": "full_run",
+  "depth": 1,
+  "endDepth": 2,
+  "endOn": [
+    "floor_exit"
+  ],
+  "maxPlayFrames": 72000
+}

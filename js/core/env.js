@@ -208,7 +208,10 @@
       else if (ctx) {
         if (sc.endOn.includes('room_clear') && ctx.targetRoom && ctx.targetRoom.cleared) reason = 'room_clear';
         else if (sc.endOn.includes('boss_kill') && g.room && g.room.type === 'boss' && g.room.cleared && g.room.bossId) reason = 'boss_kill';
-        else if (sc.endOn.includes('floor_exit') && (g.state === 'floorTransition' || g.depth > ctx.startDepth)) reason = 'floor_exit';
+        else if (sc.endOn.includes('floor_exit')) {
+          const targetDepth = sc.endDepth !== null && sc.endDepth !== undefined ? sc.endDepth : ctx.startDepth;
+          if ((g.state === 'floorTransition' && g.depth >= targetDepth) || g.depth > targetDepth) reason = 'floor_exit';
+        }
       }
       if (reason) { ep.done = ep.terminated = true; ep.reason = reason; return; }
       if (sc.maxPlayFrames && ep.playFrames >= sc.maxPlayFrames) { ep.done = ep.truncated = true; ep.reason = 'time_limit'; }

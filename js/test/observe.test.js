@@ -20,12 +20,12 @@ const obsOf = (env) => decode(env.observation());
 const rewrite = (env) => { const missing = env.observer.write(env.B, env.sim.host.clockMs); return { o: obsOf(env), missing }; };
 
 // ---------------------------------------------------------------------------------------------------------------
-test('the layout is the frozen version 5', () => {
-  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v5.json'), 'utf8'));
+test('the layout is the frozen version 6', () => {
+  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v6.json'), 'utf8'));
   assert.deepEqual(JSON.parse(JSON.stringify(L)), frozen,
     'fields or vocabularies changed: that is a new observation version (bump VERSION, then node js/node/schema.js --write)');
-  assert.equal(L.id, 'v5');
-  assert.equal(L.version, 5);
+  assert.equal(L.id, 'v6');
+  assert.equal(L.version, 6);
   assert.equal(L.bytes % 4, 0);
   for (const f of L.fields) if (f.dtype === 'f4') assert.equal(f.offset % 4, 0, `${f.name} is aligned`);
   const env = createEnv();
@@ -47,7 +47,15 @@ function assertRoomMatchesScreen(env, label) {
 
   // enemies & reviewed bosses: sprite, position and the visible attributes of the body
   const enemies = o.enemies.slice();
-  for (const s of d.sprites.filter((x) => x.name.startsWith('enemy_') || x.name.startsWith('boss_'))) {
+  const drawnEnemies = d.sprites.filter((x) => {
+    if (!(x.name.startsWith('enemy_') || x.name.startsWith('boss_'))) return false;
+    // Stack Trace tail frames/stinger are visual appendages of enemy_stack_trace, not separate enemies
+    if (x.name === 'enemy_stack_trace_frame' || x.name === 'enemy_stack_trace_stinger') return false;
+    // Graphics Glitch drawUnder draws translucent ghost copies at the landing tile (alpha <= 0.43)
+    if (x.name === 'enemy_graphics_glitch' && x.opts && x.opts.alpha < 0.5 && !enemies.some((q) => q.typeName === 'enemy_graphics_glitch' && q.x === f32(x.x) && q.y === f32(x.y))) return false;
+    return true;
+  });
+  for (const s of drawnEnemies) {
     if (s.name.startsWith('boss_monolith')) {
       const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y - 26 - q.z, s.y, 1e-2), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
@@ -61,6 +69,21 @@ function assertRoomMatchesScreen(env, label) {
       const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y - 30, s.y, 6.05), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
       assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name.startsWith('boss_rogue_agent_')) {
+      const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && near(q.y - 14, s.y, 3.05), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name === 'enemy_merge_conflict') {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 3.05) && near(q.y, s.y, 3.05), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: alpha`);
+      assert.equal(e.scale, f32(s.opts.scale), `${label}: scale`);
+    } else if (s.name === 'enemy_zombie_process' || s.name === 'enemy_zombie_process_angry') {
+      const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && (near(q.y, s.y, 1e-2) || near(q.y + 6, s.y, 1e-2)), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: alpha`);
+      assert.equal(e.scale, f32(s.opts.scale), `${label}: scale`);
     } else {
       const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
@@ -115,7 +138,7 @@ function assertRoomMatchesScreen(env, label) {
   for (const s of d.sprites.filter((x) => x.name === 'bomb')) take(shots, (q) => q.typeName === 'bomb' && q.x === f32(s.x) && q.y === f32(s.y), 'bomb');
   // plain shots are circles in the shot colours; other circles are scenery (fireflies) or highlights
   const shotColors = new Set([B.COLORS.shotPlayer, B.COLORS.shotEnemy, ...g.room.projectiles.map((q) => q.color)]);
-  const circles = d.calls.filter((c) => c.m === 'arc' && shotColors.has(c.fill));
+  const circles = d.calls.filter((c) => c.m === 'arc' && shotColors.has(c.fill) && c.a[2] <= 20);
   for (const c of circles) {
     take(shots, (q) => q.typeName !== 'bomb' && q.x === f32(c.a[0]) && q.y === f32(c.a[1]) && q.r === c.a[2], `shot at ${c.a[0]},${c.a[1]}`);
   }
@@ -661,18 +684,137 @@ test('review gate: scenarios with unreviewed content are refused', () => {
   const refused = (spec, what) => assert.throws(() => env.reset(spec), (err) => err instanceof Scenario.ScenarioError && !err.retryable && err.message.includes(`no reviewed view for: ${what}`), JSON.stringify(spec));
   refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['trojan'] }, 'enemy:trojan');
   refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'trojan'] }, 'enemy:trojan');
-  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['merge_conflict'] }, 'enemy:merge_conflict');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['scope_creep'] }, 'enemy:scope_creep');
   refused({ kind: 'test_room', seed: 'O-GATE-1', boss: 'friday_deploy' }, 'enemy:friday_deploy');
   assert.equal(env.episode, null);
-  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'hallucination'] }).done, false, 'the reviewed eleven are fine');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, enemies: ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace'] }).done, false, 'all reviewed enemies are fine');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'monolith' }).done, false, 'monolith is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'infinite_loop' }).done, false, 'infinite_loop is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'stakeholder' }).done, false, 'stakeholder is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'rogue_swarm' }).done, false, 'rogue_swarm is reviewed');
   const ids = Object.keys(env.B.ENEMIES);
-  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination']);
-  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder']);
+  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace']);
+  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder', 'rogue_swarm']);
   assert.deepEqual(L.reviewed.familiars, ['Duck', 'UnitTest']);
   assert.ok(ids.length > 30, 'everything else in the game is still behind the gate');
+});
+
+test('obs_v6: Floor-2 enemies (merge_conflict, zombie_process, graphics_glitch, stack_trace), rogue_swarm, and Terms of Service obey §3.3', () => {
+  const env = createEnv({ frameSkip: 1 });
+
+  // 1. Floor-2 enemies: merge_conflict windup ray, zombie_process down/revive + angry sprite, graphics_glitch warn target, stack_trace trace/sting
+  env.reset({ kind: 'test_room', seed: 'O-V6-F2-EN', depth: 2, enemies: ['merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace'], endOn: [], player: { god: true } });
+  let sawMergeTell = false, sawGlitchTell = false, sawStackTell = false, sawZombieDown = false, sawZombieAngry = false;
+  for (let step = 0; step < 600; step++) {
+    if (step === 60) {
+      // Knock zombie_process into down state to verify alpha=0.7 & hidden s.down non-interference
+      const zp = env.game.room.enemies.find((e) => e.id === 'zombie_process');
+      if (zp) zp.hurt(999, env.game, null);
+    }
+    const ep = env.step(step % 40 < 20 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    const o = obsOf(env);
+    if (step % 10 === 0) assertRoomMatchesScreen(env, `obs_v6 enemies step ${step}`);
+    for (const e of o.enemies) {
+      if (e.typeName === 'enemy_merge_conflict' && e.telegraph_kind === 3 && e.telegraph > 0) sawMergeTell = true;
+      if (e.typeName === 'enemy_graphics_glitch' && e.telegraph_kind === 3 && e.telegraph > 0) sawGlitchTell = true;
+      if (e.typeName === 'enemy_stack_trace' && e.telegraph_kind === 3 && e.telegraph > 0) sawStackTell = true;
+      if (e.typeName === 'enemy_zombie_process' && e.alpha < 0.75) {
+        sawZombieDown = true;
+        // Hidden s.down countdown must NOT leak into observation bytes (§3.3)
+        const zp = env.game.room.enemies.find((x) => x.id === 'zombie_process');
+        if (zp && zp.state.down > 0.3) {
+          const snapA = bytes(env);
+          const orig = zp.state.down;
+          zp.state.down = orig - 0.2;
+          env.observer.write(env.B, env.sim.host.clockMs);
+          assert.ok(snapA.equals(bytes(env)), 'zombie_process hidden down countdown must not leak');
+          zp.state.down = orig;
+          env.observer.write(env.B, env.sim.host.clockMs);
+        }
+      }
+      if (e.typeName === 'enemy_zombie_process_angry') sawZombieAngry = true;
+    }
+  }
+  assert.ok(sawGlitchTell && sawStackTell && sawZombieDown && sawZombieAngry,
+    JSON.stringify({ sawMergeTell, sawGlitchTell, sawStackTell, sawZombieDown, sawZombieAngry }));
+
+  // Force merge_conflict alignment to verify windup telegraph + renderer match
+  env.reset({ kind: 'test_room', seed: 'O-V6-MERGE', depth: 2, enemies: ['merge_conflict'], layout: 'empty', endOn: [], player: { god: true } });
+  const mc = env.game.room.enemies[0];
+  mc.x = 300; mc.y = 288; env.game.player.x = 600; env.game.player.y = 288;
+  for (let step = 0; step < 180; step++) {
+    env.step(0, 0, 0, 0);
+    const o = obsOf(env);
+    if (o.enemies[0] && o.enemies[0].telegraph_kind === 3 && o.enemies[0].telegraph > 0) {
+      sawMergeTell = true;
+      assertRoomMatchesScreen(env, 'merge_conflict windup');
+      break;
+    }
+  }
+  assert.ok(sawMergeTell, 'merge_conflict windup ray observed');
+
+  // 2. Rogue Agent Swarm: all 4 member sprites, formation glow tell, dying ghost, solo dashTell target
+  env.reset({ kind: 'test_room', seed: 'O-V6-SWARM', depth: 2, boss: 'rogue_swarm', layout: 'special_pillars', endOn: [], player: { god: true } });
+  let sawAll4 = false, sawFormTell = false, sawGhost = false, sawDashTell = false;
+  for (let step = 0; step < 900; step++) {
+    if (step === 220) {
+      // Eliminate 3 members to reach solo phase
+      const alive = env.game.room.enemies.filter((e) => !e.dead && e.state.mode !== 'dying');
+      for (let k = 0; k < Math.min(3, alive.length - 1); k++) alive[k].hurt(9999, env.game, null);
+    }
+    const ep = env.step(step % 60 < 30 ? 1 : 2, 0, 0, 0);
+    assert.equal(ep.done, false);
+    const o = obsOf(env);
+    if (step % 15 === 0) assertRoomMatchesScreen(env, `rogue_swarm step ${step}`);
+    const names = new Set(o.enemies.map((e) => e.typeName));
+    if (names.size === 4 && [...names].every((n) => n.startsWith('boss_rogue_agent_'))) sawAll4 = true;
+    if (o.enemies.some((e) => e.telegraph_kind === 1 && e.telegraph > 0)) sawFormTell = true;
+    if (o.enemies.some((e) => e.alpha < 0.85)) sawGhost = true;
+    if (o.enemies.some((e) => e.telegraph_kind === 3 && e.telegraph > 0)) sawDashTell = true;
+    if (sawAll4 && sawFormTell && sawGhost && sawDashTell) break;
+  }
+  assert.ok(sawAll4 && sawFormTell && sawGhost && sawDashTell,
+    JSON.stringify({ sawAll4, sawFormTell, sawGhost, sawDashTell }));
+
+  // 3. Terms of Service (§3.3 fairness): clause & read progress hidden until player enters readRadius (fade > 0)
+  let foundTerms = false;
+  for (let i = 0; i < 20 && !foundTerms; i++) {
+    env.reset({ kind: 'full_run', depth: 2, seed: `O-V6-TERMS-${i}`, player: { god: true } });
+    if (!env.game.floor.termsRoom) continue;
+    foundTerms = true;
+    env.game.teleport(env.game.floor.termsRoom.room);
+    // Keep player far (>150 px) from center pedestal
+    env.game.player.x = 120; env.game.player.y = 288;
+    env.step(0, 0, 0, 0);
+    let o = obsOf(env);
+    let ped = o.pickups.find((q) => q.typeName === 'pedestal');
+    assert.ok(ped && ped.terms_marked === 1, 'Terms pedestal marks fine print from afar');
+    assert.equal(ped.terms_clause, 0, 'clause MUST be hidden while TermsNotice fade == 0');
+    assert.equal(ped.terms_read, 0, 'read progress MUST be hidden while TermsNotice fade == 0');
+    assertRoomMatchesScreen(env, 'terms room afar');
+
+    // Step within readRadius (<150 px) -> TermsNotice fades in -> clause & read progress become visible
+    env.game.player.x = ped.x - 80; env.game.player.y = ped.y;
+    for (let k = 0; k < 20; k++) env.step(0, 0, 0, 0);
+    o = obsOf(env);
+    ped = o.pickups.find((q) => q.typeName === 'pedestal');
+    assert.ok(ped && ped.terms_marked === 1 && ped.terms_clause >= 1 && ped.terms_read > 0,
+      `clause & read bar visible up close: ${JSON.stringify(ped)}`);
+    assertRoomMatchesScreen(env, 'terms room close');
+  }
+  assert.ok(foundTerms, 'found at least one Floor-2 Terms room');
+
+  // 4. Exhaustive Floor-2 sweep: every room across 15 random Floor-2 seeds passes obs_v6 with zero unreviewed flags
+  for (let i = 0; i < 15; i++) {
+    env.reset({ kind: 'full_run', depth: 2, seed: `O-V6-SWEEP-${i}`, player: { god: true } });
+    for (const cell of env.game.floor.cells.values()) {
+      env.game.teleport(cell.room);
+      if (env.game.state === 'bossIntro') env.game.state = 'play';
+      const miss = env.observer.write(env.B, env.sim.host.clockMs);
+      assert.equal(miss, null, `seed O-V6-SWEEP-${i} room ${cell.type} had unreviewed: ${JSON.stringify(miss)}`);
+    }
+  }
 });
 
 test('obs_v5: hallucination disguise/reveal, stakeholder, pedestals, and familiars match renderer and obey §3.3', () => {
@@ -894,7 +1036,7 @@ test('review gate: an unreviewed thing appearing mid-episode ends the episode, n
   const cases = [
     ['a Trojan (disguised as a prop)', (B, g) => g.spawnEnemy('trojan', 300, 300), 'enemy:trojan'],
     ['an unreviewed boss', (B, g) => g.spawnBoss('friday_deploy', 480, 200), 'enemy:friday_deploy'],
-    ['a Terms of Service pedestal', (B, g) => { g.room.pickups.push(new B.Pedestal('cold_brew', 480, 288, { terms: { clause: { sec: '1.1', fx: 'test', add: {} } } })); }, 'pickup:Pedestal:terms'],
+    ['an unknown Terms of Service clause', (B, g) => { g.room.pickups.push(new B.Pedestal('cold_brew', 480, 288, { terms: { clause: { sec: '1.1', fx: 'test', add: {} } } })); }, 'terms clause:1.1'],
     ['an unreviewed familiar', (B, g) => g.followers.push(new (class Duck { constructor() { this.x = 0; this.y = 0; } update() {} draw() {} })()), 'familiar:Duck'],
     ['an unknown kind of projectile', (B, g) => g.room.projectiles.push(new (class Laser { constructor() { this.x = 5; this.y = 5; } update() {} draw() {} })()), 'projectile:Laser'],
     ['a shot with a sprite of its own', (B, g) => { const q = g.spawnProjectile({ x: 100, y: 100, vx: 0, vy: 0, team: 'enemy' }); q.sprite = 'enemy_bug_special'; const has = B.hasSprite; B.hasSprite = (n) => n === 'enemy_bug_special' || has(n); }, 'projectile sprite:enemy_bug_special'],

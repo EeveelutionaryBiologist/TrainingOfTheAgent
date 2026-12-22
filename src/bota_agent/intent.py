@@ -248,12 +248,15 @@ def shortest_path_field(
     *,
     floating: bool = False,
     spike_cost: float = 4.0,
+    avoid_tiles: Sequence[tuple[int, int]] | None = None,
+    avoid_cost: float = 6.0,
 ) -> np.ndarray:
     """Fair Dijkstra shortest-path distance (in tiles) from every tile to `(target_col, target_row)`.
 
-    Uses ONLY the visible `9x15` `obs_v5` tile classes (`0:floor`, `5:spikes`, `6:door`; `4:pit` passable
-    when `floating=True`). All other tiles (`wall/rock/block/prop/cactus`) are impassable (`inf`), except
-    the target tile itself is always seeded at `0.0` (so open doors on outer wall borders work seamlessly).
+    Uses ONLY the visible `9x15` `obs_v6` tile classes (`0:floor`, `5:spikes`, `6:door`; `4:pit` passable
+    when `floating=True`) plus optional visible Warp-Pipe tiles (`avoid_tiles`, strictly from fair `obs.pickups`).
+    All other tiles (`wall/rock/block/prop/cactus`) are impassable (`inf`), except the target tile itself is
+    always seeded at `0.0` (so open doors and secret wall cracks on outer walls work seamlessly).
     """
     dist = np.full((GRID_ROWS, GRID_COLS), np.inf, dtype=np.float64)
     tc = int(np.clip(target_col, 0, GRID_COLS - 1))
@@ -261,6 +264,8 @@ def shortest_path_field(
     dist[tr, tc] = 0.0
     pq: list[tuple[float, int, int]] = [(0.0, tc, tr)]
     sp_cost = max(1.0, float(spike_cost))
+    av_set = {(int(c), int(r)) for c, r in avoid_tiles if (int(c), int(r)) != (tc, tr)} if avoid_tiles else None
+    av_cost = max(1.0, float(avoid_cost))
     while pq:
         d, c, r = heapq.heappop(pq)
         if d > dist[r, c]:
@@ -278,6 +283,8 @@ def shortest_path_field(
                 step_cost = 1.0 if floating else sp_cost
             else:
                 continue
+            if av_set and (nc, nr) in av_set:
+                step_cost = max(step_cost, av_cost)
             nd = d + step_cost
             if nd < dist[nr, nc]:
                 dist[nr, nc] = nd
@@ -303,6 +310,7 @@ def encode_geodesic_grid_np(
     spike_cost: float = 4.0,
     decay: float = 8.0,
     dist_field: np.ndarray | None = None,
+    avoid_tiles: Sequence[tuple[int, int]] | None = None,
 ) -> np.ndarray:
     """Encode a `GOTO_POINT` or `BOMB_POINT` target as a smooth fair geodesic potential field `exp(-d / decay)` in `(9, 15)`.
 
@@ -315,7 +323,9 @@ def encode_geodesic_grid_np(
     if dist_field is None:
         col = int(np.clip(intent.target_x // TILE_PX, 0, GRID_COLS - 1))
         row = int(np.clip(intent.target_y // TILE_PX, 0, GRID_ROWS - 1))
-        dist_field = shortest_path_field(tiles, col, row, floating=floating, spike_cost=spike_cost)
+        dist_field = shortest_path_field(
+            tiles, col, row, floating=floating, spike_cost=spike_cost, avoid_tiles=avoid_tiles
+        )
     finite = np.isfinite(dist_field)
     grid = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.float32)
     if finite.any():

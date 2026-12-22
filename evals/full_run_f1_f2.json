@@ -1,0 +1,7 @@
+{
+  "description": "Goal 2b: Sequential Floor 1 -> Floor 2 run (depth 1 through floor 2 trapdoor) on 500 fixed seeds. Success = floor_exit after Floor 2 under fair obs_v6.",
+  "scenario": "full_run_f1_f2",
+  "seed_prefix": "EVAL-F12-",
+  "episodes": 500,
+  "success": ["floor_exit"]
+}

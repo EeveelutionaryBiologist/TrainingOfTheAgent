@@ -13,7 +13,7 @@ import pytest
 from bota_harness import REASONS, Player, ReferenceTask, ScenarioError, ScenarioTask, TestRoom
 from conftest import noop, random_actions
 
-SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v5.json").read_text())
+SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "schema" / "obs_v6.json").read_text())
 
 
 def col(env, field, name):
@@ -24,9 +24,13 @@ def test_layout_is_the_frozen_schema_and_shapes_the_space(make_env, endless_task
     env = make_env(3, endless_task, workers=2)
     assert env.obs_layout == SCHEMA
     d = env.describe()["obs"]
-    assert (d["id"], d["version"], d["bytes"]) == ("v5", 5, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
-    assert d["reviewed"]["enemies"] == ["bug", "null_pointer", "memory_leak", "leaklet", "flaky_test", "spaghetti_code", "microservice", "race_condition", "jira_ticket", "deprecation_warning", "loop_segment", "hallucination"]
-    assert d["reviewed"]["bosses"] == ["monolith", "infinite_loop", "stakeholder"]
+    assert (d["id"], d["version"], d["bytes"]) == ("v6", 6, SCHEMA["bytes"]) and len(d["layout_hash"]) == 16
+    assert d["reviewed"]["enemies"] == [
+        "bug", "null_pointer", "memory_leak", "leaklet", "flaky_test", "spaghetti_code", "microservice",
+        "race_condition", "jira_ticket", "deprecation_warning", "loop_segment", "hallucination",
+        "merge_conflict", "zombie_process", "graphics_glitch", "stack_trace",
+    ]
+    assert d["reviewed"]["bosses"] == ["monolith", "infinite_loop", "stakeholder", "rogue_swarm"]
     assert d["reviewed"]["familiars"] == ["Duck", "UnitTest"]
     obs, _ = env.reset(seed=0)
     assert list(obs) == [f["name"] for f in SCHEMA["fields"]]
@@ -94,11 +98,16 @@ def test_observations_do_not_depend_on_the_process_layout(make_env):
 
 def test_review_gate_refuses_scenarios_and_ends_episodes(make_env, endless_task):
     env = make_env(3, endless_task)
-    for enemies, what in ((("bug", "trojan"), "enemy:trojan"), (("merge_conflict",), "enemy:merge_conflict")):
+    for enemies, what in ((("bug", "trojan"), "enemy:trojan"), (("scope_creep",), "enemy:scope_creep")):
         with pytest.raises(ScenarioError, match=f"no reviewed view for: {what}"):
             env.reset(seed=0, options={"scenario": TestRoom(enemies=enemies)})
     with pytest.raises(ScenarioError, match="enemy:friday_deploy"):
         env.reset(seed=0, options={"scenario": TestRoom(boss="friday_deploy")})
+    # Reviewed in v6: remaining Floor-2 enemies & rogue_swarm start cleanly under fair observation
+    obs_v6, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, enemies=("merge_conflict", "zombie_process", "graphics_glitch", "stack_trace"))})
+    assert (obs_v6["enemy_mask"].sum(axis=1) == 4).all()
+    obs_rs, _ = env.reset(seed=0, options={"scenario": TestRoom(depth=2, boss="rogue_swarm", layout="special_pillars")})
+    assert (obs_rs["enemy_mask"].sum(axis=1) == 4).all() and (obs_rs["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
     # Reviewed in v5: stakeholder, hallucination, pedestals, and familiars start cleanly under fair observation
     obs_s, _ = env.reset(seed=0, options={"scenario": TestRoom(boss="stakeholder", layout="special_pillars")})
     assert obs_s["enemy_mask"].sum() == 3 and (obs_s["hud"][:, col(env, "hud", "boss_bar")] == 1).all()
@@ -119,12 +128,12 @@ def test_review_gate_refuses_scenarios_and_ends_episodes(make_env, endless_task)
     env.reset(seed=0)
     env.step(noop(3))
     built = sum(s["instancesBuilt"] for s in env.worker_stats())
-    env.call(1, "spawn", "merge_conflict")       # privileged: an unreviewed enemy appears in env 1
+    env.call(1, "spawn", "scope_creep")          # privileged: an unreviewed enemy appears in env 1
     obs, _, terminated, truncated, info = env.step(noop(3))
     assert list(truncated) == [False, True, False] and not terminated.any()
     assert info["reason"][1] == REASONS.index("unreviewed") == 8
     fault = info["fault"][1]
-    assert fault["kind"] == "unreviewed" and fault["what"] == ["enemy:merge_conflict"] and fault["seed"] == env.scenarios[1]["seed"]
+    assert fault["kind"] == "unreviewed" and fault["what"] == ["enemy:scope_creep"] and fault["seed"] == env.scenarios[1]["seed"]
     assert info["result"][1].reason == "unreviewed"
     assert obs["enemy_mask"][1].sum() == 2, "the two Bugs are shown, the unreviewed enemy is not"
     obs, _, terminated, truncated, info = env.step(noop(3))

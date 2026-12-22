@@ -58,13 +58,15 @@
   /** Validate a scenario and fill in defaults. Needs no game. Throws ScenarioError. */
   function normalize(spec) {
     if (!spec || typeof spec !== 'object') fail('scenario must be an object');
-    const known = ['kind', 'seed', 'depth', 'player', 'endOn', 'maxPlayFrames', 'layout', 'enemies', 'boss', 'door'];
+    const known = ['kind', 'seed', 'depth', 'endDepth', 'player', 'endOn', 'maxPlayFrames', 'layout', 'enemies', 'boss', 'door'];
     for (const k of Object.keys(spec)) if (!known.includes(k)) fail(`unknown scenario field "${k}"`);
     if (!KINDS.includes(spec.kind)) fail(`scenario.kind must be one of ${KINDS.join(', ')}`);
     const seed = String(spec.seed === undefined ? '' : spec.seed).toUpperCase();
     if (!SEED.test(seed)) fail(`scenario.seed must be 1..32 characters of A-Z, 0-9 or "-", got ${JSON.stringify(spec.seed)}`);
     const depth = spec.depth === undefined ? 1 : spec.depth;
     if (!isInt(depth, 1, 99)) fail('scenario.depth must be an integer in 1..99');
+    const endDepth = spec.endDepth === undefined || spec.endDepth === null ? null : spec.endDepth;
+    if (endDepth !== null && (!isInt(endDepth, depth, 99))) fail(`scenario.endDepth must be an integer in ${depth}..99`);
     const maxPlayFrames = spec.maxPlayFrames === undefined ? 0 : spec.maxPlayFrames;
     if (!isInt(maxPlayFrames, 0, 1e9)) fail('scenario.maxPlayFrames must be a non-negative integer');
 
@@ -90,7 +92,7 @@
     const endOn = spec.endOn === undefined ? (spec.kind === 'test_room' ? ['room_clear'] : []) : spec.endOn;
     if (!Array.isArray(endOn) || endOn.some((c) => !END_CONDITIONS.includes(c))) fail(`scenario.endOn may contain: ${END_CONDITIONS.join(', ')}`);
 
-    const out = { kind: spec.kind, seed, depth, player, endOn: [...new Set(endOn)], maxPlayFrames };
+    const out = { kind: spec.kind, seed, depth, endDepth, player, endOn: [...new Set(endOn)], maxPlayFrames };
     if (spec.kind === 'full_run') {
       for (const k of ['layout', 'enemies', 'boss', 'door']) if (spec[k] !== undefined) fail(`scenario.${k} is only valid for a test_room`);
       if (out.endOn.includes('room_clear')) fail('endOn "room_clear" is only valid for a test_room');

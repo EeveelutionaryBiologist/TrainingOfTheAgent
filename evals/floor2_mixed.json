@@ -1,0 +1,7 @@
+{
+  "description": "Floor 2 mixed Legacy Codebase combat room (merge_conflict, zombie_process, graphics_glitch, stack_trace) on 500 fixed seeds (fair obs_v6).",
+  "scenario": "floor2_mixed",
+  "seed_prefix": "EVAL-F2M-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}

@@ -1,0 +1,7 @@
+{
+  "description": "Goal 2a: Full unmodified Floor 2 run (starting fresh on depth 2) on 500 fixed seeds. Success = floor_exit under fair obs_v6.",
+  "scenario": "full_run_floor2",
+  "seed_prefix": "EVAL-F2R-",
+  "episodes": 500,
+  "success": ["floor_exit"]
+}

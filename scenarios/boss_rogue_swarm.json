@@ -1,0 +1,11 @@
+{
+  "description": "Rogue Agent Swarm boss fight on floor 2 in special_pillars (fair obs_v6).",
+  "kind": "test_room",
+  "depth": 2,
+  "boss": "rogue_swarm",
+  "layout": "special_pillars",
+  "endOn": [
+    "boss_kill"
+  ],
+  "maxPlayFrames": 7200
+}

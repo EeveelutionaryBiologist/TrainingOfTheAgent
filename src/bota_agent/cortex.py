@@ -157,8 +157,10 @@ class AlgorithmicCortex:
                         )
                 continue
 
-            # 1. Occupied pedestal (free treasure/boss drop, or affordable shop item)
+            # 1. Occupied pedestal (free treasure/boss drop, or affordable shop item; skip Terms contracts)
             if ptype == "pedestal":
+                if pk.get("terms"):
+                    continue
                 if pk.get("item_kind") in ("passive", "active") and price <= credits:
                     cand = (0, dist)
                     if best_score is None or cand < best_score:
@@ -303,40 +305,83 @@ class AlgorithmicCortex:
         treasure_visited = any(rm.icon == "treasure" and rm.state in ("visited", "current") for rm in snapshot.rooms.values())
         credits = int(snapshot.player.get("credits", 0))
 
-        # Priority 5a-secret: immediately enter a freshly opened unvisited Secret Room
-        step = self._bfs_first_step(snapshot, lambda _c, rm: rm.icon == "secret" and rm.state == "seen")
-        if step is not None:
-            return CortexDecision(Intent.exit_door(step[0], reason=f"enter secret room at {step[1]}"))
-
-        # Priority 5a: unvisited Treasure Room (free item before boss)
-        if self.seek_treasure_first and not treasure_visited:
-            step = self._bfs_first_step(snapshot, lambda _c, rm: rm.icon == "treasure" and rm.state == "seen")
-            if step is not None:
-                return CortexDecision(Intent.exit_door(step[0], reason=f"seek treasure at {step[1]}"))
-
-        # Priority 5b: known Boss Room (once Treasure is visited, or if seek_treasure_first is disabled)
-        if treasure_visited or not self.seek_treasure_first:
-            step = self._bfs_first_step(
-                snapshot,
-                lambda _c, rm: (rm.icon == "boss" or rm.scan == "boss")
-                and (rm.state == "seen" or not rm.cleared or any(p.get("type") == "trapdoor" for p in rm.pickups)),
+        def _plan_bfs(avoid_stalled: bool) -> CortexDecision | None:
+            # Priority 5a-secret: immediately enter a freshly opened unvisited Secret Room
+            st = self._bfs_first_step(
+                snapshot, lambda _c, rm: rm.icon == "secret" and rm.state == "seen", avoid_stalled_doors=avoid_stalled
             )
-            if step is not None:
-                return CortexDecision(Intent.exit_door(step[0], reason=f"head to boss at {step[1]}"))
+            if st is not None:
+                return CortexDecision(Intent.exit_door(st[0], reason=f"enter secret room at {st[1]}"))
 
-        # Priority 5c: explore unvisited Normal rooms (or Shop when we can afford items) to find Treasure/Boss
-        step = self._bfs_first_step(
-            snapshot,
-            lambda _c, rm: rm.state == "seen"
-            and (rm.icon in ("", "normal") or (rm.icon == "shop" and credits >= self.shop_credit_threshold)),
-        )
-        if step is not None:
-            return CortexDecision(Intent.exit_door(step[0], reason=f"explore room {step[1]}"))
+            # Priority 5a: unvisited Treasure Room (free item before boss)
+            if self.seek_treasure_first and not treasure_visited:
+                st = self._bfs_first_step(
+                    snapshot, lambda _c, rm: rm.icon == "treasure" and rm.state == "seen", avoid_stalled_doors=avoid_stalled
+                )
+                if st is not None:
+                    return CortexDecision(Intent.exit_door(st[0], reason=f"seek treasure at {st[1]}"))
 
-        # Priority 5d: any remaining unvisited reachable room (including Boss if Treasure wasn't found, or Shop/Secret)
-        step = self._bfs_first_step(snapshot, lambda _c, rm: rm.state == "seen")
-        if step is not None:
-            return CortexDecision(Intent.exit_door(step[0], reason=f"visit remaining room {step[1]}"))
+            # Priority 5b: known Boss Room (once Treasure is visited, or if seek_treasure_first is disabled)
+            if treasure_visited or not self.seek_treasure_first:
+                st = self._bfs_first_step(
+                    snapshot,
+                    lambda _c, rm: (rm.icon == "boss" or rm.scan == "boss")
+                    and (rm.state == "seen" or not rm.cleared or any(p.get("type") == "trapdoor" for p in rm.pickups)),
+                    avoid_stalled_doors=avoid_stalled,
+                )
+                if st is not None:
+                    return CortexDecision(Intent.exit_door(st[0], reason=f"head to boss at {st[1]}"))
+
+            # Priority 5c: explore unvisited Normal rooms (or Shop when we can afford items) to find Treasure/Boss
+            st = self._bfs_first_step(
+                snapshot,
+                lambda _c, rm: rm.state == "seen"
+                and (rm.icon in ("", "normal") or (rm.icon == "shop" and credits >= self.shop_credit_threshold)),
+                avoid_stalled_doors=avoid_stalled,
+            )
+            if st is not None:
+                return CortexDecision(Intent.exit_door(st[0], reason=f"explore room {st[1]}"))
+
+            # Priority 5d: any remaining unvisited reachable room (including Boss if Treasure wasn't found, or Shop/Secret; skip Terms)
+            st = self._bfs_first_step(
+                snapshot, lambda _c, rm: rm.state == "seen" and rm.icon != "terms", avoid_stalled_doors=avoid_stalled
+            )
+            if st is not None:
+                return CortexDecision(Intent.exit_door(st[0], reason=f"visit remaining room {st[1]}"))
+
+            return None
+
+        dec_bfs = _plan_bfs(avoid_stalled=True)
+        if dec_bfs is not None:
+            return dec_bfs
+
+        # If banning a stalled door hid the ONLY BFS path to unvisited rooms (e.g. tight rock_bands / pit_island gap),
+        # back off to a walkable room-center tile once to unhook from the obstacle, then retry the true BFS door!
+        if self._stalled_doors:
+            dec_retry = _plan_bfs(avoid_stalled=False)
+            if dec_retry is not None:
+                prev_lbl = snapshot.active_intent.label if snapshot.active_intent is not None else ""
+                if trigger == WakeTrigger.STALLED and prev_lbl != "unstick_center" and snapshot.room_tiles:
+                    px = float(snapshot.player.get("x", 480.0))
+                    py = float(snapshot.player.get("y", 288.0))
+                    best_tile: tuple[float, float, float] | None = None
+                    for tr in range(1, GRID_ROWS - 1):
+                        for tc in range(1, GRID_COLS - 1):
+                            if int(snapshot.room_tiles[tr][tc]) != 0:
+                                continue
+                            tx, ty = (tc + 0.5) * TILE_PX, (tr + 0.5) * TILE_PX
+                            d_p = float(np.hypot(tx - px, ty - py))
+                            if d_p < 96.0:
+                                continue
+                            d_c = float(np.hypot(tx - 480.0, ty - 288.0))
+                            if best_tile is None or d_c < best_tile[0]:
+                                best_tile = (d_c, tx, ty)
+                    if best_tile is not None:
+                        return CortexDecision(
+                            Intent.goto_point(best_tile[1], best_tile[2], label="unstick_center", target_kind="point", reason="unstick from obstacle")
+                        )
+                self._stalled_doors = {k for k in self._stalled_doors if k[0] != snapshot.current_room}
+                return dec_retry
 
         # Priority 5e: known Boss room even if previously entered and left
         step = self._bfs_first_step(
@@ -347,10 +392,19 @@ class AlgorithmicCortex:
         if step is not None:
             return CortexDecision(Intent.exit_door(step[0], reason=f"return to boss at {step[1]}"))
 
-        # Fallback: pick any passable door in the current room
+        # Fallback: pick the passable door leading to the least-visited neighbor (prevents fixed-order A<->B ping-pong)
+        best_fb: tuple[int, str] | None = None
+        gx, gy = snapshot.current_room
         for d_name in DOOR_DIRS:
-            if self._can_pass_current_door(snapshot, d_name):
-                return CortexDecision(Intent.exit_door(d_name, reason="fallback open door"))
+            if not self._can_pass_current_door(snapshot, d_name):
+                continue
+            dx, dy = DOOR_STEP[d_name]
+            nb = snapshot.rooms.get((gx + dx, gy + dy))
+            vc = nb.visit_count if nb is not None else 0
+            if best_fb is None or vc < best_fb[0]:
+                best_fb = (vc, d_name)
+        if best_fb is not None:
+            return CortexDecision(Intent.exit_door(best_fb[1], reason="fallback open door"))
 
         return CortexDecision(Intent.combat(label="hold", reason="no open doors"))
 
@@ -398,7 +452,7 @@ class TwoLayerPolicy(Policy):
         self.cerebellum.eval()
         self.cortex_factory = cortex_factory
         self.cortex_meta = dict(cortex_meta) if cortex_meta is not None else None
-        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v5")
+        self.vocab = dict(vocab) if vocab is not None else load_obs_vocab("v6")
         self.deterministic = bool(deterministic)
         self.seed = int(seed)
         self.name = name
@@ -530,13 +584,18 @@ class TwoLayerPolicy(Policy):
                     spike_cost = 8.0 if (hearts_vis and eff_hp <= 2.0) else 4.0
                     tc = int(np.clip(it.target_x // TILE_PX, 0, GRID_COLS - 1))
                     tr = int(np.clip(it.target_y // TILE_PX, 0, GRID_ROWS - 1))
-                    cache_key = (state.hippocampi[i].current_room, int(it.mode), tc, tr, floating, spike_cost)
+                    pipe_tiles = tuple(
+                        (int(pk["tile"][0]), int(pk["tile"][1]))
+                        for pk in state.hippocampi[i].current_pickups
+                        if pk.get("type") == "pipe" and pk.get("tile")
+                    )
+                    cache_key = (state.hippocampi[i].current_room, int(it.mode), tc, tr, floating, spike_cost, pipe_tiles)
                     cached = state.goal_grid_cache[i]
                     if cached is not None and cached[0] == cache_key:
                         gg_list.append(cached[1])
                     else:
                         gg_i = encode_geodesic_grid_np(
-                            it, obs["tiles"][i], floating=floating, spike_cost=spike_cost
+                            it, obs["tiles"][i], floating=floating, spike_cost=spike_cost, avoid_tiles=pipe_tiles
                         )
                         state.goal_grid_cache[i] = (cache_key, gg_i)
                         gg_list.append(gg_i)

@@ -1,0 +1,7 @@
+{
+  "description": "The boss_rogue_swarm scenario (Rogue Agent Swarm on floor 2 in special_pillars) on 500 fixed seeds. Success = boss_kill (fair obs_v6).",
+  "scenario": "boss_rogue_swarm",
+  "seed_prefix": "EVAL-BRS-",
+  "episodes": 500,
+  "success": ["boss_kill"]
+}

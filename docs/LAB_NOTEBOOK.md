@@ -1331,6 +1331,50 @@ Warm-started from `checkpoints/goal1_v4_obs_v5.pt` (`configs/goal1_bomb_point_v1
 
 - Next milestone: review remaining Floor-2 entities (`merge_conflict`, `zombie_process`, `graphics_glitch`, `rogue_swarm`, Terms of Service room) in `obs_v6`, add Floor-2 locked-door Approval routing + multi-floor evaluation, and train `Cerebellum` floor-by-floor before pushing full sequential multi-floor runs!
 
+---
+
+## Entry 21 — 2026-12-21 (`branch: floor2-obs-v6`): Fair `obs_v6` + Floor 2 (*Legacy Codebase*) & Sequential `F1 → F2` Breakthrough (`goal2_v2_obs_v6.pt`) — 91.0% Floor 1, 53.0% Floor 2, 53.0% Sequential `F1 → F2`!
+
+### 1. 200-Floor Audit & Strictly Fair `obs_v6` (`js/core/observe.js`, `schema/obs_v6.json`)
+
+Audited 200 live Floor-2 (*Legacy Codebase*) runs (`avg = 14.0 rooms/floor`, `98/200` Terms rooms, `151/200` Secret rooms, `2,826` rooms total) and completed 100% §3.3-fair coverage of Floor 2 (**0 review-gate gaps across 200 floors**):
+- **Byte layout (`8,196` B/env, `num_sprites: 37 → 47`, appending IDs `38..47` so all Floor-1 IDs stay unchanged):**
+  - Added 4 Floor-2 enemies: `merge_conflict` (`charger` windup ray → `telegraph_kind = target`), `zombie_process` (down `alpha *= 0.7`, `flip = 0`; hidden `s.down` never leaked; revived `enemy_zombie_process_angry`), `graphics_glitch` (warn ghost center `(tx, ty)`), `stack_trace` (`trace` aim ring + `sting`/`hold` extended tip `(tx, ty)`).
+  - Added Floor-2 boss `rogue_swarm` (`boss_rogue_agent_a..d`, flickering dying `alpha`, formation glow `windup`, solo dash `target`, solo spiral `ring`).
+  - Added **Terms of Service** (`Pedestal.terms` + `TermsNotice`): expanded `pickups` `11 → 14` cols (`terms_marked`, `terms_clause`, `terms_read`); `terms_clause` (`1..12` in `vocab.terms_clauses`) and `terms_read` (`0..1`) stay exact `0` until `TermsNotice.fade > 0`. (`EntityEncoder.pickup_mlp` only reads `pickups[:, :, :9]`, so warm-start only expands `entity_enc.sprite_emb.weight: (38, 16) → (48, 16)` with exact step-0 Floor-1 bit-equivalence!)
+- **Multi-floor harness & Layer-2 hardening:**
+  - Added `endDepth` (`end_depth` in `FullRun`) in `js/core/scenario.js`, `js/core/env.js`, and `src/bota_harness/scenario.py` plus 4 new 500-seed Floor-2 suites (`boss_rogue_swarm`, `floor2_mixed`, `full_run_floor2`, `full_run_f1_f2`).
+  - Added fair **Warp-Pipe avoidance** (`avoid_tiles` cost `6.0` in `intent.py` + `TwoLayerPolicy` live pipe tiles), **Terms room skipping** in `AlgorithmicCortex` & safe Terms-clause surfacing in `OllamaCortex`, and **`AlgorithmicCortex` door-stall unstick recovery** (fixes `rock_bands`/`pit_island` stall fallback loops by nudging to room center and retrying the true BFS door, plus least-visited fallback — cutting `full_run_floor2` timeouts in half `12.0% → 6.7%` and adding `+3.5 pp` win on identical weights!).
+- **Verification:** **102/102 Python tests** and **62/62 JS tests** passing (including full renderer cross-checks + §3.3 hidden-state non-interference for every Floor-2 entity & Terms, sequential `F1 → F2` traversal, `obs_v5 → obs_v6` warm-start exactness, pipe avoidance, and unstick recovery).
+
+### 2. Two-Stage Floor-2 Training (`Goal2Floor2Task`, 8M Decisions Total on 1× RTX 4090)
+
+- **Stage 1 (`configs/goal2_floor2_v1.yaml`, 4.0M dec, warm-start from `checkpoints/goal1_v5_bomb_obs_v5.pt`, `1h 00m`, ~6.2k dec/s):**
+  - 8-bucket curriculum: `weights = [0.14, 0.28, 0.20, 0.08, 0.06, 0.02, 0.12, 0.10]` (`f1_rehearsal`, `f2_combat`, `infinite_loop`, `infinite_loop_scaffold`, `rogue_swarm`, `rogue_swarm_scaffold`, `nav`, `bomb_point`), `lr: 1.2e-4 → 2.0e-5`, `ent_coef: 0.008 → 0.002`, `Reward v5`.
+  - Broke through `boss_infinite_loop` (`0.0% → 30.0%` at `u0280`, still climbing steeply), doubled `full_run_floor2` (`14.3% → 31.5%`) and `full_run_f1_f2` (`12.5% → 27.5%`), pushed `BOMB_POINT` to **87.2% wall / 89.7% rock CLEAN**, and set a new Floor-1 record (`81.5%`, `0.735` secrets/ep). Exported `checkpoints/goal2_v1_obs_v6.pt` (`3.27 MB`).
+- **Stage 2 (`configs/goal2_floor2_v2.yaml`, 4.0M dec, warm-start from `checkpoints/goal2_v1_obs_v6.pt`, `1h 00m`, ~6.4k dec/s):**
+  - Eliminated the Stage-1 entropy spike via a calm schedule (`lr: 8.0e-5 → 1.5e-5`, `ent_coef: 0.003 → 0.001`), added `pit_island` to `MAZE_NAV_LAYOUTS`, and focused **36% on `infinite_loop`** (`0.28` std + `0.08` scaffold) + **24% Floor-2 combat** + **14% nav** + **14% F1 rehearsal** + **4% `rogue_swarm`** + **8% `BOMB_POINT`**.
+  - Exported milestone checkpoint **`checkpoints/goal2_v2_obs_v6.pt`** (`3.27 MB`, `u0280`, `805,691` params).
+
+### 3. Progression Table: Zero-Shot → Stage 1 (`v1`) → Stage 2 (`v2`, 200-Seed Evals)
+
+| Suite | Zero-Shot (`goal1_v5_bomb`, n=56–60) | Stage 1 `goal2_v1` (n=200) | **Stage 2 `goal2_v2` (n=200)** | `v2` Key Metrics |
+|---|---:|---:|---:|---|
+| **`boss_infinite_loop`** | `0.0%` (`177.8` dmg_out) | `30.0%` (`312.4` dmg_out) | **76.5%** (`374.1` dmg_out) | `23.5%` death, `0.0%` to, `3.78` dmg_in |
+| **`boss_rogue_swarm`** | `100.0%` (`1.05` dmg_in) | `100.0%` (`0.48` dmg_in) | **99.5%** (`0.47` dmg_in) | Virtually hitless (`0.47` dmg_in) |
+| **`floor2_mixed`** | `91.7%` (`2.47` dmg_in) | `87.5%` (`2.02` dmg_in) | **96.0%** (`1.77` dmg_in) | `1.5%` death, `2.5%` to |
+| **`full_run_floor1`** | `80.5%` (`0.355` sec/ep) | `81.5%` (`0.735` sec/ep) | **91.0%** (`182/200`) | `6.5%` death, **`2.5%` to**, `3.01` dmg_in, `0.90` sec/ep, `9/200` hitless, `10/10` first seeds |
+| **`full_run_floor2`** | `14.3%` (`21.4%` to) | `31.5%` (`12.0%` to) | **53.0%** (`106/200`) | `36.0%` death, `11.0%` to, `0.79` sec/ep, **`1/200` hitless Floor 2!** |
+| **`full_run_f1_f2`** | `12.5%` (`32.1%` to) | `27.5%` (`1.045` sec/ep) | **53.0%** (`106/200`) | **`95.0%` (`190/200`) clear F1** (`8` deaths, `2` to) → **`55.8%` conditional F2 clear**, `7.5%` total to, `1.02` sec/ep |
+| **Isolated `BOMB_POINT`** | `66.7%` wall / `55.2%` rock | `87.2%` wall / `89.7%` rock | **82.1% wall / 72.4% rock** | `97.4%` wall safe, `0` wall double-bombs, `~0.8–1.0` secrets/run |
+
+### 4. Key Takeaways & Next Step
+
+1. **Sequential multi-floor snowballing is real!** On `full_run_f1_f2` (n=200), the agent clears Floor 1's boss **`95.0%`** of the time (`190/200`, only `8` F1 deaths and `2` F1 timeouts!), then carries its Floor-1 items, guardrails, and secret-room loot into Floor 2 to achieve **`55.8%` conditional Floor-2 clears** — giving **`53.0%` (`106/200`) sequential `F1 → F2` clears** (matching standalone Floor 2 `53.0%`!).
+2. **Floor 1 shattered 90% (`91.0%`, `182/200`)** with timeouts down to `2.5%` and `0.90` secrets/episode — proving Floor-2 combat/boss exposure + Cortex unstick recovery lifted Floor 1 too instead of hurting it.
+3. **Zero hard wall yet!** Ready to commit & merge `floor2-obs-v6` → `main` and push into **Floor 3 (*Forgotten Branches*, `obs_v7`)** + sequential **`F1 → F2 → F3`**!
+
+
 
 
 

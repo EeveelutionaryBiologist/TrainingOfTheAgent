@@ -744,3 +744,170 @@ def test_bomb_point_training_bucket_and_ppo_smoke(tmp_path):
     )
     run_dir = train_ppo(ppo_cfg, mod_y, rew_y)
     assert (run_dir / "checkpoints" / "latest.pt").is_file()
+
+
+def test_obs_v6_warm_start_pipe_avoidance_and_terms_handling():
+    """Verify obs_v5->obs_v6 warm-start exactness, geodesic Warp-Pipe avoidance, and Terms pedestal skipping."""
+    from bota_agent.intent import GRID_COLS, GRID_ROWS, encode_geodesic_grid_np, encode_intent_np
+    from bota_agent.model import load_state_dict_compat, obs_to_torch
+
+    # 1. Geodesic Warp-Pipe avoidance raises cost on live pipe tiles so paths route around them
+    tiles = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.int32)
+    tiles[0, :] = 1; tiles[-1, :] = 1; tiles[:, 0] = 1; tiles[:, -1] = 1
+    tiles[4, 14] = 6  # right door
+    it = Intent.exit_door("right")
+    g_plain = encode_geodesic_grid_np(it, tiles)
+    g_avoid = encode_geodesic_grid_np(it, tiles, avoid_tiles={(10, 4)})
+    # Pipe tile (10, 4) becomes much less attractive than stepping around via (10, 3) or (10, 5)
+    assert g_avoid[4, 10] < g_plain[4, 10]
+    assert g_avoid[3, 10] > g_avoid[4, 10] and g_avoid[5, 10] > g_avoid[4, 10]
+
+    # 2. obs_v5 (num_sprites=37) -> obs_v6 (num_sprites=47) zero-init warm-start preserves bit-exact step-0 outputs
+    torch.manual_seed(0)
+    net5 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v5"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    net5.eval()
+    net6 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v6"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    expanded = load_state_dict_compat(net6, net5.state_dict())
+    net6.eval()
+    assert any("entity_enc.sprite_emb.weight" in e for e in expanded)
+
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=("bug",), layout="pillars")), frame_skip=4)
+    try:
+        obs, _ = env.reset(seed=0)
+        b_obs = {k: v[None] for k, v in obs.items()}
+        t_obs = obs_to_torch(b_obs, torch.device("cpu"))
+        goal = torch.from_numpy(encode_intent_np(Intent.combat(), (480.0, 288.0), goal_dim=INTENT_DIM)[None])
+        ggrid = torch.zeros((1, GRID_ROWS, GRID_COLS), dtype=torch.float32)
+        with torch.no_grad():
+            l5, v5, _ = net5.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+            l6, v6, _ = net6.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+        for a, b in zip(l5, l6):
+            assert torch.allclose(a, b, atol=1e-5)
+        assert torch.allclose(v5, v6, atol=1e-5)
+    finally:
+        env.close()
+
+    # 3. Hippocampus parses Terms columns & AlgorithmicCortex skips Terms pedestals cleanly
+    vocab6 = load_obs_vocab("v6")
+    ped_id = vocab6["sprites"].index("pedestal") + 1
+    hip = Hippocampus(vocab6, decisions_per_sec=15.0)
+    o = {
+        "player": np.zeros(29, dtype=np.float32),
+        "hud": np.zeros(11, dtype=np.float32),
+        "doors": np.zeros((4, 5), dtype=np.uint8),
+        "pickups": np.zeros((16, 14), dtype=np.float32),
+        "pickup_mask": np.zeros(16, dtype=np.uint8),
+        "enemies": np.zeros((32, 20), dtype=np.float32),
+        "enemy_mask": np.zeros(32, dtype=np.uint8),
+        "shots": np.zeros((96, 8), dtype=np.float32),
+        "shot_mask": np.zeros(96, dtype=np.uint8),
+        "tiles": tiles.copy(),
+        "minimap": np.zeros((5, 7, 8), dtype=np.uint8),
+    }
+    o["player"][0] = 480.0; o["player"][1] = 288.0; o["player"][8] = 1.0
+    o["player"][9] = 6.0; o["player"][10] = 6.0; o["hud"][0] = 2.0; o["hud"][2] = 1.0
+    o["doors"][1, 0] = 1; o["doors"][1, 1] = 1  # right door
+    o["pickups"][0, 0] = float(ped_id)
+    o["pickups"][0, 1] = 480.0; o["pickups"][0, 2] = 224.0
+    o["pickups"][0, 9] = 1.0; o["pickups"][0, 10] = 1.0  # passive item #1
+    o["pickups"][0, 11] = 1.0  # terms_marked
+    o["pickups"][0, 12] = 1.0  # terms_clause #1 (visible only while TermsNotice.fade > 0)
+    o["pickups"][0, 13] = 0.25  # terms_read
+    o["pickup_mask"][0] = 1
+
+    t0 = hip.observe(o)
+    snap = hip.snapshot()
+    assert snap.current_pickups[0]["terms"] is True
+    assert snap.current_pickups[0]["terms_clause"] == vocab6["terms_clauses"][0]
+    dec = AlgorithmicCortex().plan(snap, t0)
+    assert dec.intent.target_kind == "door" and dec.intent.door_dir == "right"
+
+    # 4. AlgorithmicCortex unstick recovery: if stalling on the ONLY BFS door, nudge toward room center then retry
+    o_st = {k: v.copy() for k, v in o.items()}
+    o_st["pickups"][:] = 0.0; o_st["pickup_mask"][:] = 0
+    o_st["player"][0] = 100.0; o_st["player"][1] = 288.0  # wedged near left wall
+    o_st["doors"][3, 0] = 1; o_st["doors"][3, 1] = 1  # left door -> visited room
+    hip_u = Hippocampus(vocab6, decisions_per_sec=15.0)
+    cortex_u = AlgorithmicCortex(bomb_secret_walls=False)
+    t_u0 = hip_u.observe(o_st)
+    # Mark (-1, 0) as visited so (1, 0) via right door is the ONLY unvisited room
+    hip_u.rooms[(-1, 0)].state = "visited"
+    dec_u0 = cortex_u.plan(hip_u.snapshot(), t_u0)
+    assert dec_u0.intent.door_dir == "right"
+    hip_u.record_plan(dec_u0.intent, t_u0)
+    dec_u1 = cortex_u.plan(hip_u.snapshot(), WakeTrigger.STALLED)
+    assert dec_u1.intent.label == "unstick_center"
+    hip_u.record_plan(dec_u1.intent, WakeTrigger.STALLED)
+    dec_u2 = cortex_u.plan(hip_u.snapshot(), WakeTrigger.INTENT_COMPLETED)
+    assert dec_u2.intent.door_dir == "right"
+
+
+def test_goal2_floor2_sequential_f1_f2_and_ppo_smoke(tmp_path):
+    """Verify FullRun(depth=1, end_depth=2) sequential traversal and Goal2Floor2Task PPO smoke run."""
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.ppo import PPOConfig, train_ppo
+    from bota_agent.tasks import Goal2Floor2Task, make_task
+
+    # 1. Sequential Floor 1 -> Floor 2 end-to-end Layer-2 traversal (fair obs_v6)
+    env = BotaEnv(
+        ScenarioTask(FullRun(seed="T-L2-F1F2-0", depth=1, end_depth=2, player=Player(god=True), end_on=("floor_exit",), max_play_frames=72000)),
+        frame_skip=4,
+    )
+    hip = Hippocampus(load_obs_vocab("v6"), decisions_per_sec=15.0, stall_seconds=4.0)
+    cortex = AlgorithmicCortex(seek_treasure_first=True, bomb_secret_walls=False)
+    try:
+        obs, _ = env.reset()
+        intent = Intent.combat()
+        depths_seen: set[int] = set()
+        for _ in range(3000):
+            depths_seen.add(int(round(float(obs["hud"][0]))))
+            trig = hip.observe(obs)
+            if trig is not None:
+                dec = cortex.plan(hip.snapshot(), trig)
+                hip.record_plan(dec.intent, trig, notes=dec.notes)
+                intent = dec.intent
+            if intent.mode == IntentMode.COMBAT:
+                env.call("killAll")
+                act = np.array([0, 0, 0, 0], dtype=np.int64)
+            else:
+                px, py = float(obs["player"][P_X]), float(obs["player"][P_Y])
+                mv = _bfs_walk_action(obs["tiles"], px, py, intent.target_x, intent.target_y)
+                act = np.array([mv, 0, 0, 0], dtype=np.int64)
+            obs, _, term, trunc, info = env.step(act)
+            if term or trunc:
+                assert info["result"].reason == "floor_exit"
+                assert info["result"].events.get("floor_exits", 0) == 2
+                break
+        assert depths_seen == {1, 2}
+    finally:
+        env.close()
+
+    # 2. Goal2Floor2Task YAML config + PPO smoke run with obs_v5 -> obs_v6 warm-start
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal2_floor2_v1.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and ppo_y.task == "goal2_floor2" and mod_y.num_sprites == 47
+    task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
+    assert isinstance(task, Goal2Floor2Task)
+
+    ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "goal1_v5_bomb_obs_v5.pt"
+    ppo_cfg = PPOConfig(
+        task="goal2_floor2",
+        task_kwargs=dict(ppo_y.task_kwargs),
+        num_envs=8,
+        workers=2,
+        total_decisions=256,
+        rollout_steps=32,
+        seq_len=16,
+        update_epochs=1,
+        num_minibatches=2,
+        out_dir=str(tmp_path),
+        run_name="g2_smoke",
+        init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
+        save_every_updates=1,
+        eval_every_updates=0,
+        eval_suites=(),
+        progress_bar=False,
+    )
+    run_dir = train_ppo(ppo_cfg, mod_y, rew_y)
+    assert (run_dir / "checkpoints" / "latest.pt").is_file()

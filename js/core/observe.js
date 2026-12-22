@@ -29,11 +29,11 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const ID = 'v5';
-  const VERSION = 5;
+  const ID = 'v6';
+  const VERSION = 6;
   const FPS = 60;
 
-  // ---- vocabularies (frozen for version 5; index 0 always means "none") -------------------------------------
+  // ---- vocabularies (frozen for version 6; index 0 always means "none") -------------------------------------
   // Entity types are the names of the sprites the game draws, so "type" is what is on screen by construction.
   const SPRITES = [
     'enemy_bug', 'enemy_null_pointer', 'enemy_memory_leak', 'enemy_leaklet',
@@ -47,9 +47,13 @@
     'boss_infinite_loop', 'boss_infinite_loop_segment',
     'enemy_hallucination', 'boss_stakeholder', 'boss_stakeholder_angry',
     'pedestal', 'familiar_duck', 'orbital_test',
+    'enemy_merge_conflict', 'enemy_zombie_process', 'enemy_zombie_process_angry',
+    'enemy_graphics_glitch', 'enemy_stack_trace',
+    'boss_rogue_swarm', 'boss_rogue_agent_a', 'boss_rogue_agent_b', 'boss_rogue_agent_c', 'boss_rogue_agent_d',
   ];
   const TELEGRAPH_KINDS = ['windup', 'ring', 'target'];
   const ITEM_KINDS = ['passive', 'active'];
+  const TERMS_CLAUSES = ['4.2', '7.1', '9.3', '12.8', '15.4', '18.6', '2.1', '3.7', '11.2', '14.9', '21.5', '30.0'];
   const DOOR_KINDS = ['normal', 'boss', 'treasure', 'shop', 'terms', 'secret'];
   const DOOR_DIRS = ['up', 'right', 'down', 'left'];
   const PROP_KINDS = ['crate', 'bush', 'package', 'carton', 'sandcastle'];
@@ -85,11 +89,16 @@
     deprecation_warning: { sprite: 'enemy_deprecation_warning', behavior: 'orbit', customDraw: 'drawOver' },
     loop_segment: { sprite: 'boss_infinite_loop_segment', behavior: 'worm_segment', customDraw: 'draw' },
     hallucination: { sprite: 'enemy_hallucination', behavior: 'mimic', customDraw: 'draw' },
+    merge_conflict: { sprite: 'enemy_merge_conflict', behavior: 'charge', customDraw: 'draw' },
+    zombie_process: { sprite: 'enemy_zombie_process', altSprites: ['enemy_zombie_process_angry'], behavior: 'revive', customDraw: 'draw' },
+    graphics_glitch: { sprite: 'enemy_graphics_glitch', behavior: 'glitch', customDraw: 'drawUnder' },
+    stack_trace: { sprite: 'enemy_stack_trace', behavior: 'stack_trace', customDraw: 'draw' },
   };
   const REVIEWED_BOSSES = {
     monolith: { sprite: 'boss_monolith', phase2Sprite: 'boss_monolith_cracked', behavior: 'monolith' },
     infinite_loop: { sprite: 'boss_infinite_loop', behavior: 'infinite_loop' },
     stakeholder: { sprite: 'boss_stakeholder', phase2Sprite: 'boss_stakeholder_angry', behavior: 'stakeholder' },
+    rogue_swarm: { sprite: 'boss_rogue_swarm', memberSprites: ['boss_rogue_agent_a', 'boss_rogue_agent_b', 'boss_rogue_agent_c', 'boss_rogue_agent_d'], behavior: 'rogue_swarm' },
   };
 
   // ---- layout -------------------------------------------------------------------------------------------------
@@ -108,7 +117,8 @@
   const ENEMY = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'scale', 'alpha', 'flip', 'flash', 'frozen', 'flying',
     'hp_shown', 'hp_ratio', 'z', 'telegraph_kind', 'telegraph', 'tx', 'ty'];
   const SHOT = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'urgent'];
-  const PICKUP = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'alpha', 'price', 'item_kind', 'item_id'];
+  const PICKUP = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'alpha', 'price', 'item_kind', 'item_id',
+    'terms_marked', 'terms_clause', 'terms_read'];
   const FAMILIAR = ['type', 'x', 'y', 'vx', 'vy', 'fresh', 'r', 'flash'];
   const DOOR = ['present', 'kind', 'locked', 'closed', 'crack'];
   const MINIMAP = ['state', 'icon', 'link_up', 'link_right', 'link_down', 'link_left', 'scan', 'scan_edge'];
@@ -150,13 +160,14 @@
       passive_items: PASSIVE_ITEMS, bosses: BOSSES, map_icons: MAP_ICONS, scan_types: SCAN_TYPES, tile_classes: TILE_CLASSES, facings: FACINGS,
       telegraph_kinds: TELEGRAPH_KINDS,
       item_kinds: ITEM_KINDS,
+      terms_clauses: TERMS_CLAUSES,
       map_states: ['none', 'seen', 'visited', 'current'],
     },
     reviewed: {
       enemies: Object.keys(ENEMIES),
       bosses: Object.keys(REVIEWED_BOSSES),
       projectiles: ['Projectile', 'Bomb'],
-      pickups: ['Pickup', 'Pedestal', 'Trapdoor', 'Pipe'],
+      pickups: ['Pickup', 'Pedestal', 'TermsNotice', 'Trapdoor', 'Pipe'],
       props: PROP_KINDS,
       familiars: ['Duck', 'UnitTest'],
     },
@@ -168,7 +179,12 @@
   const SPRITE_INDEX = new Map(SPRITES.map((n, i) => [n, i + 1]));
   const ACTIVE_INDEX = new Map(ACTIVE_ITEMS.map((n, i) => [n, i + 1]));
   const PASSIVE_INDEX = new Map(PASSIVE_ITEMS.map((n, i) => [n, i + 1]));
-  const ENEMY_VIEW = new Map(Object.keys(ENEMIES).map((id) => [id, { sprite: ENEMIES[id].sprite, type: SPRITES.indexOf(ENEMIES[id].sprite) + 1 }]));
+  const TERMS_INDEX = new Map(TERMS_CLAUSES.map((s, i) => [s, i + 1]));
+  const ENEMY_VIEW = new Map(Object.keys(ENEMIES).map((id) => {
+    const def = ENEMIES[id];
+    const allowed = new Set([def.sprite, ...(def.altSprites || [])]);
+    return [id, { sprite: def.sprite, allowedSprites: allowed, type: SPRITES.indexOf(def.sprite) + 1 }];
+  }));
   const BOSS_VIEW = new Map(Object.keys(REVIEWED_BOSSES).map((id) => {
     const b = REVIEWED_BOSSES[id];
     return [id, {
@@ -176,6 +192,7 @@
       type: SPRITES.indexOf(b.sprite) + 1,
       phase2Sprite: b.phase2Sprite || null,
       phase2Type: b.phase2Sprite ? SPRITES.indexOf(b.phase2Sprite) + 1 : 0,
+      memberSprites: b.memberSprites ? new Set(b.memberSprites) : null,
     }];
   }));
   const T_TEL_WINDUP = TELEGRAPH_KINDS.indexOf('windup') + 1;
@@ -221,6 +238,7 @@
       } else if (want.customDraw === 'draw') {
         if (beh.drawUnder || beh.drawOver || typeof beh.draw !== 'function') problems.push(`behaviour "${def.behavior}" of "${id}" draw hooks differ from reviewed draw`);
       }
+      if (want.altSprites) for (const sp of want.altSprites) if (!B.hasSprite(sp)) problems.push(`enemy "${id}" alt sprite "${sp}" missing`);
     }
     for (const id of Object.keys(REVIEWED_BOSSES)) {
       const def = B.BOSSES[id], want = REVIEWED_BOSSES[id];
@@ -230,6 +248,11 @@
       const beh = B.BOSS_BEHAVIORS[def.behavior];
       if (!beh || typeof beh.draw !== 'function') problems.push(`boss behaviour "${def.behavior}" of "${id}" missing reviewed draw`);
       if (want.phase2Sprite && !B.hasSprite(want.phase2Sprite)) problems.push(`boss "${id}" phase-2 sprite "${want.phase2Sprite}" missing`);
+      if (want.memberSprites) for (const sp of want.memberSprites) if (!B.hasSprite(sp)) problems.push(`boss "${id}" member sprite "${sp}" missing`);
+    }
+    if (!B.TEXT || !Array.isArray(B.TEXT.TERMS_CLAUSES)) problems.push('TERMS_CLAUSES missing');
+    else {
+      for (const cl of B.TEXT.TERMS_CLAUSES) if (!TERMS_INDEX.has(cl.sec)) problems.push(`terms clause "${cl.sec}" is not in the vocabulary`);
     }
     for (const type of Object.keys(B.PICKUP_TYPES)) {
       if (!SPRITES.includes(B.PICKUP_TYPES[type].sprite)) problems.push(`pickup type "${type}" draws "${B.PICKUP_TYPES[type].sprite}", which is not in the vocabulary`);
@@ -464,7 +487,7 @@
           if (!bview) { this._flag(`enemy:${e.id}`); continue; }
         } else {
           const view = ENEMY_VIEW.get(e.id);
-          if (!view || (e.spriteName && e.spriteName !== view.sprite)) { this._flag(`enemy:${e.id}`); continue; }
+          if (!view || (e.spriteName && !view.allowedSprites.has(e.spriteName))) { this._flag(`enemy:${e.id}`); continue; }
           // Hallucination (REQUIREMENTS §3.3): while disguised it is drawn identically to its disguise pickup
           // and must appear ONLY in `pickups` (never in `enemies` or `hud.enemies_total`).
           if (e.id === 'hallucination' && e.state && e.state.mode === 'disguised') {
@@ -489,11 +512,16 @@
         if (e.isBoss) {
           const bview = BOSS_VIEW.get(e.id);
           const s = e.state || {};
-          // Monolith (boss.js L452-484) & Stakeholder (boss.js L671): phase 2 swaps sprite
+          // Monolith (boss.js L452-484) & Stakeholder (boss.js L671): phase 2 swaps sprite;
+          // Rogue Agent Swarm (boss.js L1246, L1445): each member draws s.sprite (boss_rogue_agent_a..d)
           const isP2 = s.phase === 2 && bview.phase2Type > 0;
-          out[at + E.type] = isP2 ? bview.phase2Type : bview.type;
+          if (bview.memberSprites && s.sprite && bview.memberSprites.has(s.sprite)) {
+            out[at + E.type] = SPRITE_INDEX.get(s.sprite);
+          } else {
+            out[at + E.type] = isP2 ? bview.phase2Type : bview.type;
+          }
           out[at + E.scale] = 1;
-          out[at + E.alpha] = e.spawnDelay > 0 ? 0.6 : 1;                    // boss.js L477 / L673 / L1117
+          out[at + E.alpha] = e.spawnDelay > 0 ? 0.6 : (e.id === 'rogue_swarm' ? e.alpha : 1);
           out[at + E.flip] = 0;
           if (e.id === 'monolith') {
             out[at + E.z] = (s.lift || 0) + (s.air || 0);                    // sprite offset above ground baseline
@@ -530,18 +558,38 @@
               out[at + E.telegraph_kind] = T_TEL_WINDUP;
               out[at + E.telegraph] = 1;
             }
+          } else if (e.id === 'rogue_swarm') {
+            // Rogue Agent Swarm (boss.js draw): formation glow before shot, solo dashTell dashed line + target ring,
+            // solo spiral glow
+            const cfg = (s.group && s.group.cfg) || { tell: 0.45, soloDashTell: 0.65 };
+            if (s.telling && s.mode === 'formation') {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.cd) / Math.max(1e-6, cfg.tell)));
+            } else if (s.mode === 'dashTell' && s.to) {
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, cfg.soloDashTell)));
+              out[at + E.tx] = s.to.x;
+              out[at + E.ty] = s.to.y;
+            } else if (s.mode === 'spiral') {
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = 0.5;
+            }
           }
         } else {
-          out[at + E.type] = ENEMY_VIEW.get(e.id).type;
+          const eview = ENEMY_VIEW.get(e.id);
+          out[at + E.type] = (e.spriteName && eview.allowedSprites.has(e.spriteName)) ? SPRITE_INDEX.get(e.spriteName) : eview.type;
           out[at + E.scale] = e.scale * (e.sizeMult || 1);
           const appear = e.spawnDelay > 0 ? 1 - e.spawnDelay / 0.5 : 1;      // fades in while it wakes up
           let alpha = e.alpha * Math.max(0, Math.min(1, 0.3 + 0.7 * appear));
           if (e.id === 'loop_segment') {
             if (e.intangible) alpha *= 0.6;                                  // boss.js L1173
             out[at + E.frozen] = 0;                                          // boss.js L1174 (noFrost: true)
+          } else if (e.id === 'zombie_process' && e.state && e.state.down > 0) {
+            alpha *= 0.7;                                                    // enemy.js L866: lying down at alpha 0.7
           }
           out[at + E.alpha] = alpha;
-          out[at + E.flip] = !e.def.noFlip && e.vx < -5 ? 1 : 0;             // the sprite is mirrored
+          const isZombieDown = e.id === 'zombie_process' && e.state && e.state.down > 0;
+          out[at + E.flip] = (!isZombieDown && !e.def.noFlip && e.vx < -5) ? 1 : 0;   // the sprite is mirrored
           if (showHp && !e.noHpBar && !e.proxy) {                            // Code Review item: drawHpBar (never bosses)
             out[at + E.hp_shown] = 1;
             out[at + E.hp_ratio] = Math.max(0, e.hp / e.maxHp);
@@ -565,6 +613,45 @@
             // Infinite Loop segment (boss.js L1172): cyan glow with intensity 1 - fireIn / 0.5
             out[at + E.telegraph_kind] = T_TEL_WINDUP;
             out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - e.state.fireIn / 0.5));
+          } else if (e.id === 'merge_conflict' && e.state && e.state.mode === 'windup') {
+            // Merge Conflict (enemy.js L699-706): shaking + red "<<<<<<<"/">>>>>>>" + ground direction ray
+            const dur = Math.max(1e-6, (e.params && e.params.windup) || 0.5);
+            const k = Math.max(0, Math.min(1, 1 - Math.max(0, e.state.t) / dur));
+            const rayLen = e.r + 46 + 50 * k;
+            out[at + E.telegraph_kind] = T_TEL_TARGET;
+            out[at + E.telegraph] = k;
+            out[at + E.tx] = e.x + (e.state.dx || 0) * rayLen;
+            out[at + E.ty] = e.y + (e.state.dy || 0) * rayLen;
+          } else if (e.id === 'graphics_glitch' && e.state && e.state.mode === 'warn') {
+            // Graphics Glitch (enemy.js drawUnder): ghost copies at landing tile (s.tx, s.ty)
+            const dur = Math.max(1e-6, (e.params && e.params.warn) || 0.4);
+            const k = Math.max(0, Math.min(1, 1 - Math.max(0, e.state.t) / dur));
+            out[at + E.telegraph_kind] = T_TEL_TARGET;
+            out[at + E.telegraph] = k;
+            out[at + E.tx] = e.state.tx;
+            out[at + E.ty] = e.state.ty;
+          } else if (e.id === 'stack_trace' && e.state) {
+            // Stack Trace (enemy.js L3229-3296): aim line + target ring during 'trace'; extended tail during 'sting'/'hold'
+            const s = e.state, P = e.params || {};
+            const reach = e.r + 4 + (s.n || 5) * (P.spacing || 30);
+            const c = Math.cos(s.dir || 0), sn = Math.sin(s.dir || 0);
+            if (s.mode === 'trace') {
+              const tele = Math.max(1e-6, (P.track || 0.5) + (P.lock || 0.35));
+              let free = reach;
+              for (let dist = 6; dist <= reach; dist += 6) {
+                if (room.isSolidAt(e.x + c * dist, e.y + sn * dist, 'shot', false)) { free = dist - 6; break; }
+              }
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, s.t / tele));
+              out[at + E.tx] = e.x + c * free;
+              out[at + E.ty] = e.y + sn * free;
+            } else if (s.mode === 'sting' || s.mode === 'hold') {
+              const dist = reach * (s.ext || 0);
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = 1;
+              out[at + E.tx] = e.x + c * dist;
+              out[at + E.ty] = e.y + sn * dist;
+            }
           }
         }
       }
@@ -595,17 +682,26 @@
       }
 
       // ---- things on the floor (pickup.js draw methods; disguised Hallucinations already pushed above) ----
+      const termsNotices = new Map();
       for (const q of room.pickups) {
         if (q.dead) continue;
         const c = q.constructor;
+        if (c === B.TermsNotice) {
+          // Pure UI overlay popup for a Terms pedestal; its visible state is merged into that Pedestal row (§3.3)
+          if (q.pd) termsNotices.set(q.pd, q);
+          continue;
+        }
         if (c === B.Pedestal) {
-          if (q.terms) { this._flag('pickup:Pedestal:terms'); continue; }    // Terms of Service not reviewed yet
           if (q.itemId) {
             const def = B.ITEMS[q.itemId];
             if (!def || (!def.active && !PASSIVE_INDEX.has(q.itemId)) || (def.active && !ACTIVE_INDEX.has(q.itemId))) {
               this._flag(`pedestal item:${q.itemId}`);
               continue;
             }
+          }
+          if (q.terms && q.terms.clause && !TERMS_INDEX.has(q.terms.clause.sec)) {
+            this._flag(`terms clause:${q.terms.clause.sec}`);
+            continue;
           }
           pickups.push(q);
           continue;
@@ -631,6 +727,16 @@
             out[at + K.price] = q.price || 0;
             out[at + K.item_kind] = def.active ? T_ITEM_ACTIVE : T_ITEM_PASSIVE;
             out[at + K.item_id] = def.active ? ACTIVE_INDEX.get(q.itemId) : PASSIVE_INDEX.get(q.itemId);
+            if (q.terms) {
+              // "♥ + fine print" is always drawn below the pedestal; clause & read bar ONLY when TermsNotice fades in
+              out[at + K.terms_marked] = 1;
+              const tn = termsNotices.get(q);
+              if (tn && tn.fade > 0) {
+                out[at + K.terms_clause] = TERMS_INDEX.get(q.terms.clause.sec) || 0;
+                const readMax = Math.max(1e-6, (B.TERMS && B.TERMS.readTime) || 1.0);
+                out[at + K.terms_read] = Math.max(0, Math.min(1, (q.terms.readT || 0) / readMax));
+              }
+            }
           }
         } else if (c === B.Pickup) {
           out[at + K.type] = q.opened ? T_CHEST_OPEN : SPRITE_INDEX.get(q.def.sprite);
