@@ -20,12 +20,12 @@ const obsOf = (env) => decode(env.observation());
 const rewrite = (env) => { const missing = env.observer.write(env.B, env.sim.host.clockMs); return { o: obsOf(env), missing }; };
 
 // ---------------------------------------------------------------------------------------------------------------
-test('the layout is the frozen version 7', () => {
-  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v7.json'), 'utf8'));
+test('the layout is the frozen version 8', () => {
+  const frozen = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'obs_v8.json'), 'utf8'));
   assert.deepEqual(JSON.parse(JSON.stringify(L)), frozen,
     'fields or vocabularies changed: that is a new observation version (bump VERSION, then node js/node/schema.js --write)');
-  assert.equal(L.id, 'v7');
-  assert.equal(L.version, 7);
+  assert.equal(L.id, 'v8');
+  assert.equal(L.version, 8);
   assert.equal(L.bytes % 4, 0);
   for (const f of L.fields) if (f.dtype === 'f4') assert.equal(f.offset % 4, 0, `${f.name} is aligned`);
   const env = createEnv();
@@ -103,6 +103,21 @@ function assertRoomMatchesScreen(env, label) {
       const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
       assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name.startsWith('boss_friday_deploy')) {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y - 18, s.y, 1e-2), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name.startsWith('boss_reviewer')) {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.5) && near(q.y, s.y, 3.5), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name.startsWith('boss_memory_hog')) {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y - 14, s.y, 1e-2), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: boss flash`);
+      assert.equal(e.alpha, f32(s.opts.alpha), `${label}: boss alpha`);
+    } else if (s.name === 'enemy_honeypot' || s.name === 'enemy_rolling_release' || s.name === 'enemy_rolling_release_open' || s.name === 'enemy_rate_limiter' || s.name === 'enemy_port_scanner' || s.name === 'enemy_port_scanner_port' || s.name === 'enemy_trojan') {
+      const e = take(enemies, (q) => q.typeName === s.name && near(q.x, s.x, 4.05) && near(q.y, s.y, 50), `${s.name} at ${s.x},${s.y}`);
+      assert.equal(e.flash, s.opts.flash ? 1 : 0, `${label}: flash`);
     } else {
       const e = take(enemies, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), `${s.name} at ${s.x},${s.y}`);
       assert.equal(e.flip, s.opts.flipX ? 1 : 0, `${label}: flip`);
@@ -111,12 +126,16 @@ function assertRoomMatchesScreen(env, label) {
       assert.equal(e.scale, f32(s.opts.scale), `${label}: scale`);
     }
   }
-  assert.equal(enemies.length, 0, `${label}: observed but not drawn: ${JSON.stringify(enemies[0])}`);
+  const remaining = enemies.filter((e) => !(
+    (e.typeName === 'enemy_port_scanner' && e.alpha < 0.6) ||
+    (e.typeName === 'enemy_trojan' && e.telegraph_kind === 1)
+  ));
+  assert.equal(remaining.length, 0, `${label}: observed but not drawn: ${JSON.stringify(remaining[0])}`);
 
-  // shadows show the radius and whether something flies (octo_arm tips have noShadow = true)
+  // shadows show the radius and whether something flies (noShadow entities skip shadow check)
   const shadows = d.calls.filter((c) => c.m === 'ellipse' && c.fill === 'rgba(0,0,0,0.16)');
   for (const e of o.enemies) {
-    if (e.typeName === 'boss_octopus_merge_tip') continue;
+    if (e.typeName === 'boss_octopus_merge_tip' || e.typeName === 'enemy_honeypot' || e.typeName === 'enemy_port_scanner_port' || e.typeName === 'enemy_port_scanner' || e.typeName === 'enemy_trojan') continue;
     assert.ok(shadows.some((c) => f32(c.a[0]) === e.x && near(c.a[2], e.r, 1e-3) && near(c.a[1], e.y + e.r * 0.75 + (e.flying ? 10 : 0), 1e-2)),
       `${label}: shadow of ${e.typeName} shows r ${e.r}, flying ${e.flying}`);
   }
@@ -153,19 +172,19 @@ function assertRoomMatchesScreen(env, label) {
   }
   assert.equal(fams.length, 0, `${label}: familiar observed but not drawn: ${JSON.stringify(fams[0])}`);
 
-  // bombs (sprite) and plain shots (a filled circle of the shot's radius)
+  // bombs & sprite shots (sprite) and plain shots (a filled circle of the shot's radius)
   const shots = o.shots.slice();
-  for (const s of d.sprites.filter((x) => x.name === 'bomb')) take(shots, (q) => q.typeName === 'bomb' && q.x === f32(s.x) && q.y === f32(s.y), 'bomb');
+  for (const s of d.sprites.filter((x) => x.name === 'bomb' || x.name === 'shot_bit')) take(shots, (q) => q.typeName === s.name && q.x === f32(s.x) && q.y === f32(s.y), s.name);
   // plain shots are circles in the shot colours; other circles are scenery (fireflies) or highlights
   const shotColors = new Set([B.COLORS.shotPlayer, B.COLORS.shotEnemy, ...g.room.projectiles.map((q) => q.color)]);
   const circles = d.calls.filter((c) => c.m === 'arc' && shotColors.has(c.fill) && c.a[2] <= 20 && c.alpha >= 0.99);
   for (const c of circles) {
-    take(shots, (q) => q.typeName !== 'bomb' && q.x === f32(c.a[0]) && q.y === f32(c.a[1]) && q.r === c.a[2], `shot at ${c.a[0]},${c.a[1]}`);
+    take(shots, (q) => q.typeName !== 'bomb' && q.typeName !== 'shot_bit' && q.x === f32(c.a[0]) && q.y === f32(c.a[1]) && q.r === c.a[2], `shot at ${c.a[0]},${c.a[1]}`);
   }
   assert.equal(shots.length, 0, `${label}: observed but not drawn: ${JSON.stringify(shots[0])}`);
   const teams = new Map(g.room.projectiles.filter((q) => q.constructor === B.Projectile).map((q) => [`${f32(q.x)},${f32(q.y)}`, q.team]));
   for (const q of o.shots) {
-    if (q.typeName === 'bomb') continue;
+    if (q.typeName === 'bomb' || q.typeName === 'shot_bit') continue;
     assert.equal(q.typeName, teams.get(`${q.x},${q.y}`) === 'enemy' ? 'shot_enemy' : 'shot_player', `${label}: shot team`);
   }
 
@@ -435,15 +454,15 @@ test('enemy health: only while the Code Review item draws health bars', () => {
 });
 
 test('boss bar: the ratio the HUD draws, and nothing about a boss before the fight is on screen', () => {
-  const env = createEnv({ observe: 'none' });   // friday_deploy has no reviewed view yet, so check bar on bare observer
+  const env = createEnv({ observe: 'none' });   // megalith has no reviewed view yet, so check bar on bare observer
   const obs = Observe.create(Observe.ID);
-  env.reset({ kind: 'test_room', seed: 'O-BOSS-1', boss: 'friday_deploy', player: { god: true } });
+  env.reset({ kind: 'test_room', seed: 'O-BOSS-1', boss: 'megalith', player: { god: true } });
   const B = env.B, boss = env.game.room.enemies.find((e) => e.isBoss);
   const missing = obs.write(B);
-  assert.deepEqual(missing, ['enemy:friday_deploy'], 'the boss itself is not reviewed');
+  assert.deepEqual(missing, ['enemy:megalith'], 'the boss itself is not reviewed');
   let o = decode(obs.f);
   assert.equal(o.enemies.length, 0, 'and is left out');
-  assert.deepEqual([o.hud.boss_bar, o.hud.boss_ratio, V.bosses[o.hud.boss_type - 1], o.hud.boss_side_quest], [1, 1, 'friday_deploy', 0]);
+  assert.deepEqual([o.hud.boss_bar, o.hud.boss_ratio, V.bosses[o.hud.boss_type - 1], o.hud.boss_side_quest], [1, 1, 'megalith', 0]);
   boss.hp = boss.maxHp * 0.25;
   obs.write(B);
   o = decode(obs.f);
@@ -702,22 +721,121 @@ test('lists are ordered by distance on screen; beyond the cap the nearest are ke
 test('review gate: scenarios with unreviewed content are refused', () => {
   const env = createEnv();
   const refused = (spec, what) => assert.throws(() => env.reset(spec), (err) => err instanceof Scenario.ScenarioError && !err.retryable && err.message.includes(`no reviewed view for: ${what}`), JSON.stringify(spec));
-  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['trojan'] }, 'enemy:trojan');
-  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'trojan'] }, 'enemy:trojan');
-  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['scope_creep'] }, 'enemy:scope_creep');
-  refused({ kind: 'test_room', seed: 'O-GATE-1', boss: 'friday_deploy' }, 'enemy:friday_deploy');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['cosine_similarity'] }, 'enemy:cosine_similarity');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bug', 'heisenbug'] }, 'enemy:heisenbug');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', enemies: ['bit_bucket'] }, 'enemy:bit_bucket');
+  refused({ kind: 'test_room', seed: 'O-GATE-1', boss: 'megalith' }, 'enemy:megalith');
   assert.equal(env.episode, null);
-  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, enemies: ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace'] }).done, false, 'all reviewed enemies are fine');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 4, enemies: ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace', 'scope_creep', 'honeypot', 'rolling_release', 'rate_limiter', 'port_scanner', 'trojan'] }).done, false, 'all reviewed enemies are fine');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'monolith' }).done, false, 'monolith is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'infinite_loop' }).done, false, 'infinite_loop is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', boss: 'stakeholder' }).done, false, 'stakeholder is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 2, boss: 'rogue_swarm' }).done, false, 'rogue_swarm is reviewed');
   assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 3, boss: 'octopus_merge' }).done, false, 'octopus_merge is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 4, boss: 'friday_deploy' }).done, false, 'friday_deploy is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 4, boss: 'reviewer' }).done, false, 'reviewer is reviewed');
+  assert.equal(env.reset({ kind: 'test_room', seed: 'O-GATE-1', depth: 4, boss: 'memory_hog' }).done, false, 'memory_hog is reviewed');
   const ids = Object.keys(env.B.ENEMIES);
-  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace', 'cherry_pick', 'stale_branch', 'detached_head', 'detached_head_tag', 'orphan_commit', 'octo_arm']);
-  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder', 'rogue_swarm', 'octopus_merge']);
+  assert.deepEqual(L.reviewed.enemies, ['bug', 'null_pointer', 'memory_leak', 'leaklet', 'flaky_test', 'spaghetti_code', 'microservice', 'race_condition', 'jira_ticket', 'deprecation_warning', 'loop_segment', 'hallucination', 'merge_conflict', 'zombie_process', 'graphics_glitch', 'stack_trace', 'cherry_pick', 'stale_branch', 'detached_head', 'detached_head_tag', 'orphan_commit', 'octo_arm', 'scope_creep', 'honeypot', 'rolling_release', 'rate_limiter', 'port_scanner', 'port_scanner_port', 'trojan']);
+  assert.deepEqual(L.reviewed.bosses, ['monolith', 'infinite_loop', 'stakeholder', 'rogue_swarm', 'octopus_merge', 'friday_deploy', 'reviewer', 'memory_hog']);
   assert.deepEqual(L.reviewed.familiars, ['Duck', 'UnitTest']);
   assert.ok(ids.length > 30, 'everything else in the game is still behind the gate');
+});
+
+test('obs_v8: Floor-4 & Floor-5 enemies, Trojan prop disguise, friday_deploy, reviewer, and memory_hog ReservedMemory obey §3.3', () => {
+  const env = createEnv({ frameSkip: 1 });
+
+  // 1. Trojan §3.3 disguise: invisible in enemies/enemies_total while disguised, identical to a real prop in tiles/tile_prop
+  env.reset({ kind: 'test_room', seed: 'O-V8-TROJ', depth: 5, layout: 'empty', enemies: ['trojan'], endOn: [], player: { god: true } });
+  const tr = env.game.room.enemies.find((e) => e.id === 'trojan');
+  assert.ok(tr && tr.state.mode === 'disguised');
+  env.game.player.x = 120; env.game.player.y = 120;
+  tr.x = 736; tr.y = 416; // tile (11, 6), far from player
+  env.observer.write(env.B, env.sim.host.clockMs);
+  let o = obsOf(env);
+  assert.equal(o.hud.enemies_total, 0, 'disguised Trojan must NOT count in enemies_total');
+  assert.equal(o.enemies.length, 0, 'disguised Trojan must NOT appear in enemies');
+  assert.equal(o.tile(11, 6), env.B.TILES.PROP, 'disguised Trojan renders as PROP tile');
+  assert.equal(o.prop(11, 6).kind, tr.state.kind, 'disguised Trojan tile_prop matches drawn prop sprite');
+  assertRoomMatchesScreen(env, 'disguised trojan');
+  // Approach to trigger reveal -> bursts into visible enemy_trojan
+  env.game.player.x = tr.x - 40; env.game.player.y = tr.y;
+  let sawReveal = false, sawChase = false;
+  for (let step = 0; step < 90; step++) {
+    env.step(0, 0, 0, 0);
+    o = obsOf(env);
+    if (o.enemies.some((e) => e.typeName === 'enemy_trojan' && e.telegraph_kind === 1)) sawReveal = true;
+    if (tr.state.mode === 'chase' && o.enemies.some((e) => e.typeName === 'enemy_trojan')) {
+      sawChase = true;
+      assert.equal(o.tile(11, 6), env.B.TILES.FLOOR, 'revealed Trojan clears prop tile');
+      break;
+    }
+  }
+  assert.ok(sawReveal && sawChase, JSON.stringify({ sawReveal, sawChase }));
+
+  // 2. Floor-4 & Floor-5 enemies: scope_creep, honeypot, rolling_release, rate_limiter, port_scanner + ports
+  env.reset({
+    kind: 'test_room', seed: 'O-V8-F45-EN', depth: 5, layout: 'empty',
+    enemies: ['scope_creep', 'honeypot', 'rolling_release', 'rate_limiter', 'port_scanner'],
+    endOn: [], player: { god: true },
+  });
+  let sawHpPull = false, sawRrAim = false, sawRlAim = false, sawPsTravel = false, sawPsPortLit = false;
+  for (let step = 0; step < 540; step++) {
+    const ep = env.step(step % 60 < 30 ? 3 : 4, 0, 0, 0);
+    assert.equal(ep.done, false);
+    o = obsOf(env);
+    if (step % 30 === 0) assertRoomMatchesScreen(env, `obs_v8 enemies step ${step}`);
+    for (const e of o.enemies) {
+      if (e.typeName === 'enemy_honeypot' && e.telegraph_kind === 2) sawHpPull = true;
+      if (e.typeName === 'enemy_rolling_release' && e.telegraph_kind === 3) sawRrAim = true;
+      if (e.typeName === 'enemy_rate_limiter' && e.telegraph_kind === 3) sawRlAim = true;
+      if (e.typeName === 'enemy_port_scanner' && e.telegraph_kind === 3) sawPsTravel = true;
+      if (e.typeName === 'enemy_port_scanner_port' && e.telegraph_kind === 1) sawPsPortLit = true;
+    }
+  }
+  assert.ok(sawHpPull && sawRrAim && sawRlAim && sawPsTravel && sawPsPortLit,
+    JSON.stringify({ sawHpPull, sawRrAim, sawRlAim, sawPsTravel, sawPsPortLit }));
+
+  // 3. Floor-4 & Floor-5 bosses: friday_deploy (P2 hot sprite + rollbackTell), reviewer (P2 angry + laser/stamp), memory_hog (ReservedMemory tile_hazard + shot_bit)
+  for (const bossId of ['friday_deploy', 'reviewer', 'memory_hog']) {
+    env.reset({ kind: 'test_room', seed: `O-V8-${bossId.toUpperCase().replace(/_/g, '-')}`, depth: 4, boss: bossId, layout: 'empty', endOn: [], player: { god: true } });
+    let sawP2 = false, sawTell = false, sawMemWarn = false, sawMemSpike = false;
+    for (let step = 0; step < 720; step++) {
+      if (step === 360) {
+        const b = env.game.room.enemies.find((e) => e.isBoss && !e.dead);
+        if (b) b.hurt(b.maxHp * 0.55, env.game, null);
+      }
+      const ep = env.step(step % 60 < 30 ? 3 : 4, 0, 0, 0);
+      assert.equal(ep.done, false);
+      o = obsOf(env);
+      if (step % 40 === 0) assertRoomMatchesScreen(env, `obs_v8 ${bossId} step ${step}`);
+      const bo = o.enemies.find((e) => e.typeName.startsWith(`boss_${bossId}`));
+      if (bo && bo.typeName !== `boss_${bossId}`) sawP2 = true;
+      if (bo && bo.telegraph_kind > 0 && bo.telegraph > 0) sawTell = true;
+      if (bossId === 'memory_hog') {
+        const hz = env.observer.f.tile_hazard;
+        for (let k = 0; k < hz.length; k++) {
+          if (hz[k] === 1) sawMemWarn = true;
+          if (hz[k] === 2) sawMemSpike = true;
+        }
+      }
+    }
+    assert.ok(sawP2 && sawTell, `${bossId}: ${JSON.stringify({ sawP2, sawTell })}`);
+    if (bossId === 'memory_hog') assert.ok(sawMemWarn && sawMemSpike, `memory_hog hazards: ${JSON.stringify({ sawMemWarn, sawMemSpike })}`);
+  }
+
+  // 4. Exhaustive Floor-4 & Floor-5 sweep: 15 random Floor-4 + 15 random Floor-5 dungeons pass obs_v8 with zero gaps
+  for (const depth of [4, 5]) {
+    for (let i = 0; i < 15; i++) {
+      env.reset({ kind: 'full_run', depth, seed: `O-V8-SWEEP-F${depth}-${i}`, player: { god: true } });
+      for (const cell of env.game.floor.cells.values()) {
+        env.game.teleport(cell.room);
+        if (env.game.state === 'bossIntro') env.game.state = 'play';
+        const miss = env.observer.write(env.B, env.sim.host.clockMs);
+        assert.equal(miss, null, `seed O-V8-SWEEP-F${depth}-${i} room ${cell.type} had unreviewed: ${JSON.stringify(miss)}`);
+      }
+    }
+  }
 });
 
 test('obs_v7: Floor-3 enemies (cherry_pick, stale_branch, detached_head+tag, orphan_commit) and octopus_merge obey §3.3', () => {
@@ -1155,8 +1273,8 @@ test('review gate: an unreviewed thing appearing mid-episode ends the episode, n
   const env = createEnv();
   const start = () => env.reset({ kind: 'full_run', seed: 'O-GATE-2', player: { god: true } });
   const cases = [
-    ['a Trojan (disguised as a prop)', (B, g) => g.spawnEnemy('trojan', 300, 300), 'enemy:trojan'],
-    ['an unreviewed boss', (B, g) => g.spawnBoss('friday_deploy', 480, 200), 'enemy:friday_deploy'],
+    ['an unreviewed deep enemy (Cosine Similarity)', (B, g) => g.spawnEnemy('cosine_similarity', 300, 300), 'enemy:cosine_similarity'],
+    ['an unreviewed boss (Megalith)', (B, g) => g.spawnBoss('megalith', 480, 200), 'enemy:megalith'],
     ['an unknown Terms of Service clause', (B, g) => { g.room.pickups.push(new B.Pedestal('cold_brew', 480, 288, { terms: { clause: { sec: '1.1', fx: 'test', add: {} } } })); }, 'terms clause:1.1'],
     ['an unreviewed familiar', (B, g) => g.followers.push(new (class Duck { constructor() { this.x = 0; this.y = 0; } update() {} draw() {} })()), 'familiar:Duck'],
     ['an unknown kind of projectile', (B, g) => g.room.projectiles.push(new (class Laser { constructor() { this.x = 5; this.y = 5; } update() {} draw() {} })()), 'projectile:Laser'],

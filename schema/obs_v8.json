@@ -1,0 +1,594 @@
+{
+ "id": "v8",
+ "version": 8,
+ "bytes": 8328,
+ "fields": [
+  {
+   "name": "player",
+   "dtype": "f4",
+   "shape": [
+    29
+   ],
+   "offset": 0,
+   "columns": [
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "fresh",
+    "facing",
+    "invulnerable",
+    "floating",
+    "hearts_visible",
+    "health",
+    "max_health",
+    "guardrails",
+    "credits",
+    "pushes",
+    "approvals",
+    "stats_visible",
+    "damage",
+    "fire_rate",
+    "speed",
+    "range",
+    "shot_speed",
+    "luck",
+    "active_visible",
+    "active_item",
+    "active_charge",
+    "active_max",
+    "lock_active",
+    "lock_pushes",
+    "lock_fire"
+   ]
+  },
+  {
+   "name": "hud",
+   "dtype": "f4",
+   "shape": [
+    11
+   ],
+   "offset": 116,
+   "columns": [
+    "depth",
+    "clock",
+    "minimap_visible",
+    "boss_bar",
+    "boss_type",
+    "boss_ratio",
+    "boss_side_quest",
+    "enemies_total",
+    "shots_total",
+    "pickups_total",
+    "items_total"
+   ]
+  },
+  {
+   "name": "enemies",
+   "dtype": "f4",
+   "shape": [
+    32,
+    20
+   ],
+   "offset": 160,
+   "columns": [
+    "type",
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "fresh",
+    "r",
+    "scale",
+    "alpha",
+    "flip",
+    "flash",
+    "frozen",
+    "flying",
+    "hp_shown",
+    "hp_ratio",
+    "z",
+    "telegraph_kind",
+    "telegraph",
+    "tx",
+    "ty"
+   ]
+  },
+  {
+   "name": "shots",
+   "dtype": "f4",
+   "shape": [
+    96,
+    8
+   ],
+   "offset": 2720,
+   "columns": [
+    "type",
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "fresh",
+    "r",
+    "urgent"
+   ]
+  },
+  {
+   "name": "pickups",
+   "dtype": "f4",
+   "shape": [
+    16,
+    14
+   ],
+   "offset": 5792,
+   "columns": [
+    "type",
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "fresh",
+    "r",
+    "alpha",
+    "price",
+    "item_kind",
+    "item_id",
+    "terms_marked",
+    "terms_clause",
+    "terms_read"
+   ]
+  },
+  {
+   "name": "familiars",
+   "dtype": "f4",
+   "shape": [
+    16,
+    8
+   ],
+   "offset": 6688,
+   "columns": [
+    "type",
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "fresh",
+    "r",
+    "flash"
+   ]
+  },
+  {
+   "name": "tiles",
+   "dtype": "u1",
+   "shape": [
+    9,
+    15
+   ],
+   "offset": 7200,
+   "columns": null
+  },
+  {
+   "name": "tile_prop",
+   "dtype": "u1",
+   "shape": [
+    9,
+    15
+   ],
+   "offset": 7335,
+   "columns": null
+  },
+  {
+   "name": "tile_damaged",
+   "dtype": "u1",
+   "shape": [
+    9,
+    15
+   ],
+   "offset": 7470,
+   "columns": null
+  },
+  {
+   "name": "tile_hazard",
+   "dtype": "u1",
+   "shape": [
+    9,
+    15
+   ],
+   "offset": 7605,
+   "columns": null
+  },
+  {
+   "name": "doors",
+   "dtype": "u1",
+   "shape": [
+    4,
+    5
+   ],
+   "offset": 7740,
+   "columns": [
+    "present",
+    "kind",
+    "locked",
+    "closed",
+    "crack"
+   ]
+  },
+  {
+   "name": "minimap",
+   "dtype": "u1",
+   "shape": [
+    5,
+    7,
+    8
+   ],
+   "offset": 7760,
+   "columns": [
+    "state",
+    "icon",
+    "link_up",
+    "link_right",
+    "link_down",
+    "link_left",
+    "scan",
+    "scan_edge"
+   ]
+  },
+  {
+   "name": "enemy_mask",
+   "dtype": "u1",
+   "shape": [
+    32
+   ],
+   "offset": 8040,
+   "columns": null
+  },
+  {
+   "name": "shot_mask",
+   "dtype": "u1",
+   "shape": [
+    96
+   ],
+   "offset": 8072,
+   "columns": null
+  },
+  {
+   "name": "pickup_mask",
+   "dtype": "u1",
+   "shape": [
+    16
+   ],
+   "offset": 8168,
+   "columns": null
+  },
+  {
+   "name": "familiar_mask",
+   "dtype": "u1",
+   "shape": [
+    16
+   ],
+   "offset": 8184,
+   "columns": null
+  },
+  {
+   "name": "items",
+   "dtype": "u1",
+   "shape": [
+    64
+   ],
+   "offset": 8200,
+   "columns": null
+  },
+  {
+   "name": "item_mask",
+   "dtype": "u1",
+   "shape": [
+    64
+   ],
+   "offset": 8264,
+   "columns": null
+  }
+ ],
+ "vocab": {
+  "sprites": [
+   "enemy_bug",
+   "enemy_null_pointer",
+   "enemy_memory_leak",
+   "enemy_leaklet",
+   "shot_player",
+   "shot_enemy",
+   "bomb",
+   "pickup_heart_half",
+   "pickup_heart",
+   "pickup_guardrail",
+   "pickup_credit",
+   "pickup_credit5",
+   "pickup_push",
+   "pickup_push2",
+   "pickup_approval",
+   "pickup_chest",
+   "pickup_readme",
+   "pickup_chest_locked",
+   "pickup_chest_open",
+   "trapdoor",
+   "pipe",
+   "enemy_flaky_test",
+   "enemy_spaghetti_code",
+   "enemy_microservice",
+   "boss_monolith",
+   "boss_monolith_cracked",
+   "enemy_race_condition",
+   "enemy_jira_ticket",
+   "enemy_deprecation_warning",
+   "boss_infinite_loop",
+   "boss_infinite_loop_segment",
+   "enemy_hallucination",
+   "boss_stakeholder",
+   "boss_stakeholder_angry",
+   "pedestal",
+   "familiar_duck",
+   "orbital_test",
+   "enemy_merge_conflict",
+   "enemy_zombie_process",
+   "enemy_zombie_process_angry",
+   "enemy_graphics_glitch",
+   "enemy_stack_trace",
+   "boss_rogue_swarm",
+   "boss_rogue_agent_a",
+   "boss_rogue_agent_b",
+   "boss_rogue_agent_c",
+   "boss_rogue_agent_d",
+   "enemy_cherry_pick",
+   "enemy_cherry_pick_angry",
+   "enemy_stale_branch",
+   "enemy_stale_branch_yellow",
+   "enemy_stale_branch_brown",
+   "enemy_stale_branch_bare",
+   "enemy_detached_head",
+   "enemy_detached_head_lost",
+   "enemy_detached_head_tag",
+   "enemy_detached_head_tag_glow",
+   "enemy_orphan_commit",
+   "boss_octopus_merge",
+   "boss_octopus_merge_tip",
+   "enemy_scope_creep",
+   "enemy_honeypot",
+   "enemy_rolling_release",
+   "enemy_rolling_release_open",
+   "enemy_rate_limiter",
+   "enemy_port_scanner",
+   "enemy_port_scanner_port",
+   "enemy_trojan",
+   "boss_friday_deploy",
+   "boss_friday_deploy_hot",
+   "boss_reviewer",
+   "boss_reviewer_angry",
+   "boss_memory_hog",
+   "boss_memory_hog_frag",
+   "shot_bit"
+  ],
+  "door_kinds": [
+   "normal",
+   "boss",
+   "treasure",
+   "shop",
+   "terms",
+   "secret"
+  ],
+  "door_dirs": [
+   "up",
+   "right",
+   "down",
+   "left"
+  ],
+  "prop_kinds": [
+   "crate",
+   "bush",
+   "package",
+   "carton",
+   "sandcastle"
+  ],
+  "active_items": [
+   "regenerate_response",
+   "stop_generating",
+   "rm_rf",
+   "compact",
+   "ctrl_z"
+  ],
+  "passive_items": [
+   "cold_brew",
+   "extra_gpu",
+   "offbrand_gpu",
+   "mech_keyboard",
+   "stack_overflow",
+   "context_window",
+   "prompt_caching",
+   "tab_completion",
+   "max_effort",
+   "monorepo",
+   "kubernetes",
+   "blockchain",
+   "technical_debt",
+   "temperature",
+   "few_shot",
+   "regex",
+   "chain_of_thought",
+   "confident_hallucination",
+   "linter",
+   "dark_mode",
+   "microservices",
+   "vibe_coding",
+   "the_cloud",
+   "rlhf",
+   "long_term_support",
+   "swap_file",
+   "electron_app",
+   "reserved_instances",
+   "graceful_degradation",
+   "calculator",
+   "deep_packet_inspection",
+   "von_neumann",
+   "sharp_left_turn",
+   "to_the_moon",
+   "constitutional_guardrails",
+   "retry_backoff",
+   "code_review",
+   "daily_standup",
+   "lgtm",
+   "off_by_one",
+   "yaml_config",
+   "git_blame",
+   "rubber_duck",
+   "unit_tests",
+   "copy_paste",
+   "on_call_pager",
+   "garbage_collector",
+   "seed_funding",
+   "benchmark_overfitting",
+   "feature_flag"
+  ],
+  "bosses": [
+   "monolith",
+   "stakeholder",
+   "friday_deploy",
+   "infinite_loop",
+   "rogue_swarm",
+   "agent_swarm",
+   "reviewer",
+   "octopus_merge",
+   "nested_loop",
+   "megalith",
+   "shareholder",
+   "memory_hog",
+   "ransomware",
+   "system_prompt"
+  ],
+  "map_icons": [
+   "boss",
+   "treasure",
+   "shop",
+   "secret",
+   "terms"
+  ],
+  "scan_types": [
+   "boss",
+   "secret"
+  ],
+  "tile_classes": [
+   "floor",
+   "wall",
+   "rock",
+   "block",
+   "pit",
+   "spikes",
+   "door",
+   "prop",
+   "cactus"
+  ],
+  "facings": [
+   "up",
+   "down",
+   "left",
+   "right"
+  ],
+  "telegraph_kinds": [
+   "windup",
+   "ring",
+   "target"
+  ],
+  "tile_hazards": [
+   "mem_warn",
+   "mem_spike"
+  ],
+  "item_kinds": [
+   "passive",
+   "active"
+  ],
+  "terms_clauses": [
+   "4.2",
+   "7.1",
+   "9.3",
+   "12.8",
+   "15.4",
+   "18.6",
+   "2.1",
+   "3.7",
+   "11.2",
+   "14.9",
+   "21.5",
+   "30.0"
+  ],
+  "map_states": [
+   "none",
+   "seen",
+   "visited",
+   "current"
+  ]
+ },
+ "reviewed": {
+  "enemies": [
+   "bug",
+   "null_pointer",
+   "memory_leak",
+   "leaklet",
+   "flaky_test",
+   "spaghetti_code",
+   "microservice",
+   "race_condition",
+   "jira_ticket",
+   "deprecation_warning",
+   "loop_segment",
+   "hallucination",
+   "merge_conflict",
+   "zombie_process",
+   "graphics_glitch",
+   "stack_trace",
+   "cherry_pick",
+   "stale_branch",
+   "detached_head",
+   "detached_head_tag",
+   "orphan_commit",
+   "octo_arm",
+   "scope_creep",
+   "honeypot",
+   "rolling_release",
+   "rate_limiter",
+   "port_scanner",
+   "port_scanner_port",
+   "trojan"
+  ],
+  "bosses": [
+   "monolith",
+   "infinite_loop",
+   "stakeholder",
+   "rogue_swarm",
+   "octopus_merge",
+   "friday_deploy",
+   "reviewer",
+   "memory_hog"
+  ],
+  "projectiles": [
+   "Projectile",
+   "Bomb"
+  ],
+  "pickups": [
+   "Pickup",
+   "Pedestal",
+   "TermsNotice",
+   "Trapdoor",
+   "Pipe",
+   "ReservedMemory"
+  ],
+  "props": [
+   "crate",
+   "bush",
+   "package",
+   "carton",
+   "sandcastle"
+  ],
+  "familiars": [
+   "Duck",
+   "UnitTest"
+  ]
+ },
+ "units": "positions in room pixels (960 x 576, origin top left), velocities in pixels per second, health in half hearts"
+}

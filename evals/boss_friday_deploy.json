@@ -1,0 +1,7 @@
+{
+  "description": "Floor 4-5 boss suite: Friday Deploy (depth 4, special_pillars) on 500 fixed seeds under fair obs_v8.",
+  "scenario": "boss_friday_deploy",
+  "seed_prefix": "EVAL-FD-",
+  "episodes": 500,
+  "success": ["boss_kill"]
+}

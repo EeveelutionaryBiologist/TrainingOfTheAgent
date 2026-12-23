@@ -1,0 +1,7 @@
+{
+  "description": "Complete Floor 5 (Production) dungeon run on 500 fixed seeds under fair obs_v8.",
+  "scenario": "full_run_floor5",
+  "seed_prefix": "EVAL-F5R-",
+  "episodes": 500,
+  "success": ["floor_exit"]
+}

@@ -947,7 +947,7 @@ def test_goal2_floor2_sequential_f1_f2_and_ppo_smoke(tmp_path):
     # 2. Goal2Floor2Task YAML config + PPO smoke run with obs_v5 -> obs_v6 warm-start
     cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal2_floor2_v1.yaml"
     ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
-    assert explicit and ppo_y.task == "goal2_floor2" and mod_y.num_sprites == 60
+    assert explicit and ppo_y.task == "goal2_floor2" and mod_y.num_sprites == 75
     task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
     assert isinstance(task, Goal2Floor2Task)
 
@@ -1009,7 +1009,7 @@ def test_goal3_floor3_obs_v7_warm_start_and_ppo_smoke(tmp_path):
 
     # 2. Goal3Floor3Task YAML config + PPO smoke run with obs_v6 -> obs_v7 warm-start
     cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal3_floor3_v1.yaml"
-    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path, obs_id="v7")
     assert explicit and ppo_y.task == "goal3_floor3" and mod_y.num_sprites == 60
     task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
     assert isinstance(task, Goal3Floor3Task)
@@ -1027,6 +1027,70 @@ def test_goal3_floor3_obs_v7_warm_start_and_ppo_smoke(tmp_path):
         num_minibatches=2,
         out_dir=str(tmp_path),
         run_name="g3_smoke",
+        init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
+        save_every_updates=1,
+        eval_every_updates=0,
+        eval_suites=(),
+        progress_bar=False,
+    )
+    run_dir = train_ppo(ppo_cfg, mod_y, rew_y)
+    assert (run_dir / "checkpoints" / "latest.pt").is_file()
+
+
+def test_goal4_floor45_obs_v8_warm_start_and_ppo_smoke(tmp_path):
+    """Verify obs_v7->obs_v8 (sprite_emb + tile_hazard grid channels) exact warm-start and Goal4Floor45Task PPO smoke."""
+    from pathlib import Path
+    from bota_agent.config import build_train_configs
+    from bota_agent.model import load_state_dict_compat, obs_to_torch
+    from bota_agent.ppo import PPOConfig, train_ppo
+    from bota_agent.tasks import Goal4Floor45Task, make_task
+
+    # 1. obs_v7 (60 sprites, 0 tile_hazards) -> obs_v8 (75 sprites, 2 tile_hazards) exact step-0 Floor-1 equivalence
+    torch.manual_seed(0)
+    net7 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v7"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    net7.eval()
+    net8 = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v8"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    expanded = load_state_dict_compat(net8, net7.state_dict())
+    net8.eval()
+    assert any("entity_enc.sprite_emb.weight" in e for e in expanded)
+    assert any("grid_enc.conv.0.weight" in e for e in expanded)
+
+    env = BotaEnv(ScenarioTask(TestRoom(enemies=("bug",), layout="pillars")), frame_skip=4)
+    try:
+        obs, _ = env.reset(seed=0)
+        b_obs = {k: v[None] for k, v in obs.items()}
+        t_obs = obs_to_torch(b_obs, torch.device("cpu"))
+        goal = torch.from_numpy(encode_intent_np(Intent.combat(), (480.0, 288.0), goal_dim=INTENT_DIM)[None])
+        ggrid = torch.zeros((1, 9, 15), dtype=torch.float32)
+        with torch.no_grad():
+            l7, v7, _ = net7.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+            l8, v8, _ = net8.forward_step(t_obs, None, macro_goal=goal, goal_grid=ggrid)
+        for a, b in zip(l7, l8):
+            assert torch.allclose(a, b, atol=1e-5)
+        assert torch.allclose(v7, v8, atol=1e-5)
+    finally:
+        env.close()
+
+    # 2. Goal4Floor45Task YAML config + PPO smoke run with obs_v7 -> obs_v8 warm-start
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "goal4_floor45_v1.yaml"
+    ppo_y, mod_y, rew_y, explicit = build_train_configs(config_path=cfg_path)
+    assert explicit and ppo_y.task == "goal4_floor45" and mod_y.num_sprites == 75 and mod_y.num_tile_hazards == 2
+    task = make_task(ppo_y.task, reward_cfg=rew_y, **ppo_y.task_kwargs)
+    assert isinstance(task, Goal4Floor45Task)
+
+    ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "goal3_v3_obs_v7.pt"
+    ppo_cfg = PPOConfig(
+        task="goal4_floor45",
+        task_kwargs=dict(ppo_y.task_kwargs),
+        num_envs=8,
+        workers=2,
+        total_decisions=256,
+        rollout_steps=32,
+        seq_len=16,
+        update_epochs=1,
+        num_minibatches=2,
+        out_dir=str(tmp_path),
+        run_name="g4_smoke",
         init_weights=str(ckpt_path) if ckpt_path.is_file() else None,
         save_every_updates=1,
         eval_every_updates=0,

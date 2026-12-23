@@ -1,0 +1,96 @@
+# Goal 4 Stage 2 — Mastering Floors 4 & 5 + Full F1->F5 Rehearsal (`obs_v8`, `goal_dim = 10`, `num_tile_hazards = 2`).
+# Continues from `checkpoints/goal4_v1_obs_v8.pt` (which already reached 94.0% floor4_mixed, 64.5% un-itemed / 96.4%
+# itemed Friday Deploy, and 53.6% itemed Memory Hog).
+# Fixes Stage-1 passive kiting by:
+#   1. Raising `boss_scaffold_prob: 0.55` on Reviewer & Memory Hog so PPO gets rich kill gradients instead of -10.6 death loops,
+#   2. Restoring `f1_f3_rehearsal: 0.22` to bring Octopus Merge & Infinite Loop right back to peak,
+#   3. Gently tightening `boss_engage_penalty: 0.032`, `boss_time_penalty: 0.005`, `time_penalty: 0.002` with a calm LR/entropy decay.
+#
+# Run from TrainingOfTheAgent/:
+#   uv run bota-agent train --config configs/goal4_floor45_v2.yaml
+
+name: goal4_floor45_v2
+task: goal4_floor45
+init: checkpoints/goal4_v1_obs_v8.pt
+seed: 67
+
+task_kwargs:
+  # [f1_f3_rehearsal, f4_combat, f5_combat, friday_deploy, reviewer, memory_hog, nav, bomb_point]
+  weights: [0.22, 0.06, 0.14, 0.06, 0.18, 0.16, 0.12, 0.06]
+  boss_scaffold_dps: true
+  boss_scaffold_prob: 0.55
+  randomize_door: true
+  nav_potential: 2.5
+  waypoint_bonus: 2.0
+  door_exit_bonus: 3.5
+  door_prob: 0.65
+  nav_push_penalty: 1.5
+  low_hp_prob: 0.50
+  active_item_prob: 0.30
+  passive_item_prob: 0.20
+  danger_close_px: 64.0
+  danger_close_penalty: 0.012
+  boss_engage_penalty: 0.032
+  maze_nav_prob: 0.70
+  boss_waypoint_prob: 0.45
+  nav_randomize_state: true
+  goal_grid_mode: geodesic
+  bomb_wall_prob: 0.55
+  bomb_plant_bonus: 3.0
+  bomb_clean_bonus: 3.5
+  bomb_bad_penalty: 2.5
+  bomb_retreat_potential: 1.5
+  bomb_max_play_frames: 1200
+  late_boss_max_play_frames: 9000
+
+model:
+  core: gru
+  goal_dim: 10
+  use_goal_grid: true
+  goal_grid_mode: geodesic
+  room_clock: true
+  reset_hidden_on_room: true
+
+reward:
+  version: 5
+  gamma: 0.996
+  hp_potential: 1.0
+  boss_hp_potential: 5.0
+  clear_bonus: 3.0
+  clean_hp_bonus: 2.4
+  hitless_bonus: 1.2
+  damage_taken_penalty: 1.1
+  denied_penalty: 0.015
+  death_penalty: 4.0
+  timeout_penalty: 3.5
+  time_penalty: 0.002
+  boss_time_penalty: 0.005
+
+ppo:
+  envs: 112
+  workers: 14
+  frame_skip: 4
+  total_decisions: 5000000
+  rollout_steps: 128
+  seq_len: 32
+  epochs: 4
+  minibatches: 8
+  gamma: 0.996
+  gae_lambda: 0.95
+  lr: 6.5e-5
+  lr_end: 1.2e-5
+  ent_coef: 0.0025
+  ent_coef_end: 0.001
+  save_every: 70
+  eval_every: 70
+  eval_episodes: 60
+  eval_final_episodes: 200
+  eval_record: 10
+  eval_suites:
+    - boss_friday_deploy
+    - boss_reviewer
+    - boss_memory_hog
+    - floor4_mixed
+    - floor5_mixed
+    - boss_octopus_merge
+    - boss_infinite_loop

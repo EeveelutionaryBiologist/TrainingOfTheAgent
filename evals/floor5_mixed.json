@@ -1,0 +1,7 @@
+{
+  "description": "Floor 5 Production mixed combat suite (rate_limiter, port_scanner, trojan) on 500 fixed seeds under fair obs_v8.",
+  "scenario": "floor5_mixed",
+  "seed_prefix": "EVAL-F5M-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}

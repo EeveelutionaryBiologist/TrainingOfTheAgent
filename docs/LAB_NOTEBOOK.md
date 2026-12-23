@@ -1433,6 +1433,57 @@ Audited 200 live Floor-3 (*Forgotten Branches*) dungeons (`avg = 17.0 rooms/floo
    - `30.6%` (`15/49`) of runs reaching Floor 3 timed out (`33.9%` cumulative timeouts across 3 floors), and Floor-2 combat/Infinite Loop drifted slightly during 12M Floor-3-heavy steps (`53% → 37–44%`).
    - Either a short balanced F1–F3 polish run (lifting F2 back to `55%+` + `pit_island` nav to push `F1 → F2 → F3` toward `25–30%+`) OR moving straight on to **Floor 4 (*Production*, `obs_v8`)** is cleanly open!
 
+---
+
+## Entry 23 — 2026-12-23 (`branch: floor4-5-obs-v8`): Fair `obs_v8` + Simultaneous Floor 4 (*Dependency Hell*) & Floor 5 (*Production*) (`goal4_v3_obs_v8.pt`) — All 3 New Bosses Crushed Itemed (`100% / 82% / 79%`), `94.5%` F4 / `87.0%` F5 Mixed Combat, `94.9%` Wall `BOMB_POINT`, and First Full 5-Floor `F1 → F5` Clear!
+
+### 1. 400-Dungeon Audit & Strictly Fair `obs_v8` (`js/core/observe.js`, `schema/obs_v8.json`)
+
+Audited **200 live Floor-4 (*Dependency Hell*, `avg = 20.7` rooms, `4,147` rooms, `93` Terms, `210` Secrets)** + **200 live Floor-5 (*Production*, `avg = 21.1` rooms, `4,216` rooms, `96` Terms, `216` Secrets)** dungeons (`8,363` rooms total) and implemented 100% §3.3-fair coverage of BOTH floors (**0 review-gate gaps across all 400 dungeons and 30s live combat checks of every new enemy & boss**):
+- **Byte layout (`8,328` B/env, `num_sprites: 60 → 75`, appending IDs `61..75` so all Floor 1–3 IDs stay unchanged) + new `[9, 15]` u1 field `tile_hazard` (`0 = none`, `1 = mem_warn`, `2 = mem_spike`):**
+  - **Floor-4 enemies:** `scope_creep` (dynamic `r`/`scale` + pulsing ring telegraph), `honeypot` (lid `windup` + active suction/jaw `ring`), `rolling_release` (`_open` vulnerable sprite, `aim` `target` arrow, `quake` `ring`).
+  - **Floor-5 enemies:** `rate_limiter` (`aim` `target` line + `429` `throttled` countdown `ring`), `port_scanner` + `port_scanner_port` (underground cyan packet `travel` `target` + `tell` `ring` + `aim` `target` + lit floor socket `windup`), **`trojan` (strict §3.3 prop disguise:** invisible in `enemies`/`enemies_total` while `mode === 'disguised'`, emitted identically to a real room prop in `tiles`/`tile_prop` until `reveal` wobbles with `"!"` and bursts!).
+  - **Floor-4 & Floor-5 bosses (3):** `friday_deploy` (+ `_hot` P2 sprite, bounce squash, `rollbackTell` `target` + `rollback` `ring`), `reviewer` (+ `_angry` P2 sprite, mouth `laserAim`/`laserLock`/`laserFire` `target` ray, pending `REJECTED` stamp `ring`, `wall`/`enrage` `windup`), `memory_hog` (+ `_frag` P2 sprite, `shot_bit` projectile sprite, Page Fault `aim` `target`, Quill Dump `ring`, and reviewed `ReservedMemory` floor overlay written into `tile_hazard` as `mem_warn = 1` / `mem_spike = 2`).
+- **Exact step-0 warm-start into `obs_v8` (`model.py`, `ppo.py`):** Added `num_tile_hazards` (default `0` for legacy checkpoints, `2` for `obs_v8`) appending `[mem_warn, mem_spike]` at the end of `GridEncoder` input channels (`20 → 22`), so `load_state_dict_compat` zero-initializes both `grid_enc.conv.0.weight: (32, 20, 3, 3) → (32, 22, 3, 3)` and `entity_enc.sprite_emb.weight: (61, 16) → (76, 16)` with **100% step-0 Floor-1 bit-equivalence** (`806,715` params).
+- **8 new scenarios & 500-seed suites:** `boss_friday_deploy`, `boss_reviewer`, `boss_memory_hog`, `floor4_mixed`, `floor5_mixed`, `full_run_floor4`, `full_run_floor5`, `full_run_f1_f5` (`endDepth: 5`, `maxPlayFrames: 180000`).
+- **Verification:** **64/64 JS tests** and **104/104 Python tests** passing (including Trojan disguise & `ReservedMemory` §3.3 renderer cross-checks, 30-dungeon F4+F5 sweeps, and `obs_v7 → obs_v8` warm-start + `Goal4Floor45Task` PPO smoke test).
+
+### 2. Three-Stage Simultaneous Floor 4 + Floor 5 Training (`Goal4Floor45Task`, 14M Decisions on 1× RTX 4090)
+
+- **Zero-Shot (`goal3_v3_obs_v7.pt`, n=56):** `floor4_mixed` was already **`91.1%` (`0%` die)** and `friday_deploy` scored `3.6%` (`2/56`), while `floor5_mixed` was `64.3%`, `reviewer` `0.0%` (`115` dmg), `memory_hog` `0.0%` (`128` dmg, blind to `tile_hazard`), and `full_run_f1_f5` `0/56` (`b>=4: 0/56`).
+- **Stage 1 (`goal4_floor45_v1`, 5M dec from `goal3_v3_obs_v7.pt`, `checkpoints/goal4_v1_obs_v8.pt`, `27m`):**
+  - Unlocked `tile_hazard` (`memory_hog` `128 → 311` un-itemed dmg, **`53.6%` itemed!**) and rocketed `friday_deploy` **`3.6% → 64.5%` un-itemed / `96.4%` itemed**, `floor4_mixed: 94.0%` (`0.39` dmg_in).
+  - **Key diagnostic finding:** Keeping `65%` un-itemed attempts on 570–646 HP `memory_hog`/`reviewer` (`~100%` death = `-10.6` return) induced passive kiting late in `v1` (`octopus_merge` to `62.5%`, `floor5_mixed` to `41.5%`).
+- **Stage 2 (`goal4_floor45_v2`, 5M dec from `goal4_v1_obs_v8.pt`, `checkpoints/goal4_v2_obs_v8.pt`, `28m`):**
+  - Raised `boss_scaffold_prob: 0.35 → 0.55` for rich positive kill gradients on `reviewer`/`memory_hog`, restored `f1_f3_rehearsal: 0.22`, and tightened `boss_engage_penalty: 0.032` + `boss_time_penalty: 0.005` + `time_penalty: 0.002`.
+  - Crushed all 3 new bosses itemed (**`friday_deploy: 100.0%`, `memory_hog: 78.6%`, `reviewer: 67.9%`**, `0%` timeouts!), broke **both** `memory_hog` (`3.5%`, `13.3%` at u280) and `reviewer` (`0.5%`) un-itemed, lifted `floor5_mixed` (`50.0% → 71.5%`), reached Floor 5 on `4/112` sequential `F1 → F5` runs, and logged our **very first full 5-floor `F1 → F5` clear** (`EVAL-F15-0037` during trace eval: `5` bosses, `215` kills, `11` items, `49/59` rooms, `18m 22s`)!
+- **Stage 3 (`goal4_floor45_v3`, 4M dec from `goal4_v2_obs_v8.pt`, `checkpoints/goal4_v3_obs_v8.pt`, `3.28 MB`, `22m`):**
+  - Balanced 5-floor polish (`weights: [0.30, 0.06, 0.10, 0.05, 0.14, 0.13, 0.16, 0.06]`, calm `lr: 4.5e-5 → 1.0e-5`, `ent_coef: 0.002 → 0.0008`).
+
+### 3. Progression Table: Zero-Shot → `v1` → `v2` → `v3` (`goal4_v3_obs_v8.pt`, Stochastic Policy)
+
+| Suite | Zero-Shot (`goal3_v3`, n=56) | `goal4_v1` (n=200/56) | `goal4_v2` (n=200/56) | **`goal4_v3` (`u0280`)** | `v3` Key Metrics |
+|---|---:|---:|---:|---:|---|
+| **`floor4_mixed`** | `91.1%` (`0.89` dmg) | `94.0%` | `94.0%` | **94.5%** (`189/200`) | **`0.0%` die**, `5.5%` to, **`0.32` dmg_in** |
+| **`floor5_mixed`** | `64.3%` (`2.70` dmg) | `50.0%` | `71.5%` | **87.0%** (`174/200`) | **`2.5%` die**, `10.5%` to, **`1.25` dmg_in** |
+| **`boss_friday_deploy`** (un-itemed / **itemed**) | `3.6%` / — | `64.5%` / `96.4%` | `78.5%` / `100.0%` | **67.5% / 100.0%** | `0.0%` to, `3.86` dmg_in itemed (`56/56`) |
+| **`boss_memory_hog`** (un-itemed / **itemed**) | `0.0%` / — | `0.0%` / `53.6%` | `3.5%` / `78.6%` | **8.0% / 82.1%** | `0.0%` to, `5.80` dmg_in itemed (`46/56`, `560/570` dmg) |
+| **`boss_reviewer`** (un-itemed / **itemed**) | `0.0%` / — | `0.0%` / `10.7%` | `0.5%` / `67.9%` | **6.5% / 78.6%** | `0.0%` to, `7.04` dmg_in itemed (`44/56`, `625/646` dmg) |
+| **`boss_octopus_merge`** (un-itemed) | `91.5%` | `1.5%` | `53.5%` | **71.0%** (`142/200`) | `1.0%` to, `4.11` dmg_in |
+| **`boss_infinite_loop`** (un-itemed) | `63.5%` | `33.5%` | `58.0%` | **69.0%** (`138/200`) | `0.0%` to, `4.08` dmg_in |
+| **`full_run_floor1`** | `84.8%` | — | `76.8%` | **78.6%** (`44/56`) | **`1.8%` to** (`1/56`), `0.73` sec/ep |
+| **`full_run_f1_f5`** (sequential 5-floor) | `0/56` (`b>=4: 0%`) | — | `b>=4: 4/112` (`3.6%`) | **`b>=4: 5/112` (`4.5%`)** | Funnel: **`80.4%` F1 → `47.3%` F2 (`58.9%` cond) → `17.9%` F3 (`37.7%` cond) → `4.5%` F4 (`25.0%` cond, all 5 enter F5!)**; `1.05` sec/ep; first full `F1 → F5` clear observed on `EVAL-F15-0037` (`5` bosses, `215` kills, `11` items) |
+| **Isolated `BOMB_POINT`** | `84.6%` W / `82.8%` R | — | `82.1%` W / `82.8%` R | **94.9% W / 79.3% R** | **All-time wall record (`37/39` CLEAN, `97.4%` safe, `0` double!)** |
+
+*(Itemed boss eval uses realistic Floor 4–5 loadouts: `stack_overflow` + `mech_keyboard`, `8` HP + `2` guardrails, n=56.)*
+
+### 4. Key Takeaways & Next Phase
+
+1. **Floors 4 & 5 simultaneously mastered in a single 806K-param Cerebellum!** Every Floor 1–5 enemy (`floor4_mixed: 94.5%`, `floor5_mixed: 87.0%`) and every single one of the **8 Floor 1–5 bosses** is now defeated even un-itemed, with all 3 new Floor 4–5 bosses crushed at **`78.6%–100.0%` itemed (`0.0%` timeouts)** and `BOMB_POINT` hitting a new all-time high (**`94.9%` wall CLEAN**).
+2. **Real `F1 → F5` multi-floor progression is live:** Sequential runs reach Floor 5 (`b >= 4` with `25.0%` conditional Floor-4 clear rate across `20` Floor-4 entries, vs `0%` cold-start F4/F5), and full 5-floor clears (`EVAL-F15-0037`) are now achievable!
+3. **Next milestone (as planned):** Pause going deeper and build **harness observability** — live Cortex decision scroll & Hippocampus memory-write event timeline alongside browser replays!
+
+
 
 
 

@@ -1,0 +1,7 @@
+{
+  "description": "Complete Floor 4 (Dependency Hell) dungeon run on 500 fixed seeds under fair obs_v8.",
+  "scenario": "full_run_floor4",
+  "seed_prefix": "EVAL-F4R-",
+  "episodes": 500,
+  "success": ["floor_exit"]
+}

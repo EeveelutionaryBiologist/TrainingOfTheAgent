@@ -94,6 +94,26 @@ FLOOR3_ENEMY_WEIGHTS = np.asarray(
 )
 FLOOR3_ENEMY_WEIGHTS /= FLOOR3_ENEMY_WEIGHTS.sum()
 
+FLOOR4_ENEMIES = (
+    "scope_creep", "honeypot", "rolling_release", "memory_leak", "race_condition",
+    "zombie_process", "graphics_glitch", "merge_conflict", "deprecation_warning",
+    "flaky_test", "spaghetti_code", "bug", "null_pointer",
+)
+FLOOR4_ENEMY_WEIGHTS = np.asarray(
+    [0.20, 0.20, 0.22, 0.07, 0.06, 0.06, 0.04, 0.04, 0.03, 0.02, 0.02, 0.02, 0.02], dtype=np.float64
+)
+FLOOR4_ENEMY_WEIGHTS /= FLOOR4_ENEMY_WEIGHTS.sum()
+
+FLOOR5_ENEMIES = (
+    "rate_limiter", "port_scanner", "trojan", "race_condition", "null_pointer",
+    "flaky_test", "graphics_glitch", "merge_conflict", "jira_ticket",
+    "deprecation_warning", "spaghetti_code", "zombie_process", "scope_creep",
+)
+FLOOR5_ENEMY_WEIGHTS = np.asarray(
+    [0.24, 0.24, 0.12, 0.07, 0.06, 0.06, 0.05, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02], dtype=np.float64
+)
+FLOOR5_ENEMY_WEIGHTS /= FLOOR5_ENEMY_WEIGHTS.sum()
+
 BOSS_ROOM_POINTS = ((480.0, 224.0), (480.0, 352.0))  # boss pedestal & trapdoor coordinates
 DOORS = ("up", "right", "down", "left")
 
@@ -1987,8 +2007,280 @@ class Goal3Floor3Task(Goal2Floor2Task):
         )
 
 
+class Goal4Floor45Task(Goal3Floor3Task):
+    """Goal 4 (`obs_v8`, `goal_dim = 10`, `num_tile_hazards = 2`) curriculum for Floors 4 & 5 + sequential F1 -> F5.
+
+    Covers Dependency Hell (Floor 4: `scope_creep`, `honeypot`, `rolling_release`), Production (Floor 5:
+    `rate_limiter`, `port_scanner` + ports, `trojan`), and all 3 new bosses (`friday_deploy`, `reviewer`,
+    `memory_hog` with `ReservedMemory` `tile_hazard`), while rehearsing Floors 1-3 (`infinite_loop`,
+    `octopus_merge`, etc.), geodesic maze nav, and `BOMB_POINT`.
+
+    Buckets (default weights = 0.12, 0.11, 0.14, 0.10, 0.18, 0.17, 0.12, 0.06):
+      0 (F1-F3 rehearsal):         25% F1, 45% F2 (Infinite Loop heavy), 30% F3 (Octopus Merge heavy)
+      1 (Floor-4 DepHell combat):  2-5 Floor-4 enemies (scope_creep, honeypot, rolling_release + carryover)
+      2 (Floor-5 Prod combat):     2-5 Floor-5 enemies (rate_limiter, port_scanner, trojan + carryover)
+      3 (Friday Deploy):           Depth 4/5 `boss="friday_deploy"` (70% standard / 30% F1-F4 scaffold)
+      4 (Antagonistic Reviewer):   Depth 4/5 `boss="reviewer"` (65% standard / 35% F1-F4 scaffold)
+      5 (The Memory Hog):          Depth 4/5 `boss="memory_hog"` (65% standard / 35% F1-F4 scaffold)
+      6 (Geodesic nav):            75% cleared maze/door/boss-point nav (depths 1-5) + 25% contested F4/F5 nav
+      7 (BOMB_POINT):              Cleared-room wall-crack & rock/prop bomb-and-retreat (depths 1-5)
+    """
+
+    name = "goal4_floor45"
+
+    def __init__(
+        self,
+        reward_cfg: RewardConfig | None = None,
+        *,
+        weights: Sequence[float] = (0.12, 0.11, 0.14, 0.10, 0.18, 0.17, 0.12, 0.06),
+        late_boss_max_play_frames: int = 9000,
+        boss_scaffold_prob: float = 0.35,
+        **kwargs: Any,
+    ):
+        w = np.asarray(weights, dtype=np.float64)
+        if len(w) != 8 or (w < 0).any() or w.sum() <= 0:
+            raise ValueError(f"Goal4Floor45Task expects 8 non-negative weights summing > 0, got {weights}")
+        super().__init__(reward_cfg=reward_cfg, weights=(0.10, 0.14, 0.24, 0.26, 0.08, 0.04, 0.08, 0.06), **kwargs)
+        self.weights = tuple((w / w.sum()).tolist())
+        self.late_boss_max_play_frames = int(late_boss_max_play_frames)
+        self.boss_scaffold_prob = float(boss_scaffold_prob)
+
+    def _f45_boss_player(self, rng: np.random.Generator, scaffold_prob: float) -> Player | None:
+        if rng.random() < scaffold_prob:
+            dps_pool = (
+                ("stack_overflow",),
+                ("prompt_caching",),
+                ("stack_overflow", "mech_keyboard"),
+                ("benchmark_overfitting",),
+                ("stack_overflow", "prompt_caching"),
+                ("confident_hallucination", "extra_gpu"),
+                ("copy_paste", "mech_keyboard"),
+            )
+            dps_items = dps_pool[int(rng.integers(0, len(dps_pool)))]
+            pushes = int(rng.choice([0, 1, 2], p=[0.20, 0.60, 0.20]))
+            p_base = Player(items=dps_items, health=8, max_health=8, guardrails=2, pushes=pushes)
+            return self._augment_player(rng, p_base, allow_passive=False)
+        return self._augment_player(rng, None, allow_passive=True)
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        bucket = int(rng.choice(8, p=self.weights))
+        self._env_bucket[env_index] = bucket
+        self._env_special_nav[env_index] = False
+        self._env_nav_mode[env_index] = "combat"
+        door = self._pick_door(rng)
+
+        if bucket == 0:
+            # Floors 1-3 rehearsal: 25% F1, 45% F2 (Infinite Loop + F2 combat), 30% F3 (Octopus Merge + F3 combat)
+            sub = float(rng.random())
+            layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            if sub < 0.08:
+                return TestRoom(
+                    depth=1, boss="monolith", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            if sub < 0.16:
+                return TestRoom(
+                    depth=1, boss="stakeholder", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            if sub < 0.25:
+                sc = self._combat_rehearsal.scenario(rng, env_index, episode_index)
+                if isinstance(sc, TestRoom):
+                    p_base = sc.player if isinstance(sc.player, Player) else None
+                    aug = self._augment_player(rng, p_base, allow_passive=True)
+                    if aug is not sc.player:
+                        return TestRoom(
+                            seed=sc.seed, depth=sc.depth, enemies=sc.enemies, boss=sc.boss,
+                            layout=sc.layout, door=sc.door, player=aug, end_on=sc.end_on,
+                            max_play_frames=sc.max_play_frames,
+                        )
+                return sc
+            if sub < 0.55:
+                return TestRoom(
+                    depth=2, boss="infinite_loop", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            if sub < 0.60:
+                return TestRoom(
+                    depth=2, boss="rogue_swarm", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            if sub < 0.70:
+                n_en = int(rng.integers(2, 5))
+                en_list = [str(rng.choice(FLOOR2_ENEMIES, p=FLOOR2_ENEMY_WEIGHTS)) for _ in range(n_en)]
+                lay = "generated" if rng.random() < 0.5 else str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+                return TestRoom(
+                    depth=2, enemies=tuple(en_list), layout=lay, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("room_clear",), max_play_frames=self.max_play_frames,
+                )
+            if sub < 0.90:
+                return TestRoom(
+                    depth=3, boss="octopus_merge", layout=layout, door=door,
+                    player=self._augment_player(rng, None, allow_passive=True),
+                    end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+                )
+            n_en = int(rng.integers(2, 5))
+            en_list = [str(rng.choice(FLOOR3_ENEMIES, p=FLOOR3_ENEMY_WEIGHTS)) for _ in range(n_en)]
+            lay = "generated" if rng.random() < 0.5 else str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+            return TestRoom(
+                depth=3, enemies=tuple(en_list), layout=lay, door=door,
+                player=self._augment_player(rng, None, allow_passive=True),
+                end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        if bucket == 1:
+            # Floor-4 Dependency Hell combat
+            lay_roll = float(rng.random())
+            layout: Any = (
+                "generated" if lay_roll < 0.45 else
+                str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))]) if lay_roll < 0.75 else
+                str(HAZARD_LAYOUTS[int(rng.integers(0, len(HAZARD_LAYOUTS)))])
+            )
+            n_en = int(rng.integers(2, 5))
+            en_list = [str(rng.choice(FLOOR4_ENEMIES, p=FLOOR4_ENEMY_WEIGHTS)) for _ in range(n_en)]
+            if rng.random() < 0.15:
+                en_list.append("hallucination")
+            player: Player | None = (
+                Player(health=int(rng.choice([2, 3, 4, 6], p=[0.25, 0.35, 0.25, 0.15])), max_health=6)
+                if rng.random() < self.low_hp_prob
+                else None
+            )
+            return TestRoom(
+                depth=4, enemies=tuple(en_list), layout=layout, door=door,
+                player=self._augment_player(rng, player, allow_passive=True),
+                end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        if bucket == 2:
+            # Floor-5 Production combat
+            lay_roll = float(rng.random())
+            layout = (
+                "generated" if lay_roll < 0.45 else
+                str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))]) if lay_roll < 0.75 else
+                str(HAZARD_LAYOUTS[int(rng.integers(0, len(HAZARD_LAYOUTS)))])
+            )
+            n_en = int(rng.integers(2, 5))
+            en_list = [str(rng.choice(FLOOR5_ENEMIES, p=FLOOR5_ENEMY_WEIGHTS)) for _ in range(n_en)]
+            if all(e == "trojan" for e in en_list):
+                en_list[0] = "rate_limiter"
+            if rng.random() < 0.15:
+                en_list.append("hallucination")
+            player = (
+                Player(health=int(rng.choice([2, 3, 4, 6], p=[0.25, 0.35, 0.25, 0.15])), max_health=6)
+                if rng.random() < self.low_hp_prob
+                else None
+            )
+            return TestRoom(
+                depth=5, enemies=tuple(en_list), layout=layout, door=door,
+                player=self._augment_player(rng, player, allow_passive=True),
+                end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        if bucket == 3:
+            # Boss: Friday Deploy (depth 4/5)
+            layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            depth = 4 if rng.random() < 0.65 else 5
+            return TestRoom(
+                depth=depth, boss="friday_deploy", layout=layout, door=door,
+                player=self._f45_boss_player(rng, scaffold_prob=min(0.45, self.boss_scaffold_prob)),
+                end_on=("boss_kill",), max_play_frames=self.boss_max_play_frames,
+            )
+
+        if bucket == 4:
+            # Boss: The Antagonistic Reviewer (depth 4/5)
+            layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            depth = 4 if rng.random() < 0.65 else 5
+            return TestRoom(
+                depth=depth, boss="reviewer", layout=layout, door=door,
+                player=self._f45_boss_player(rng, scaffold_prob=self.boss_scaffold_prob),
+                end_on=("boss_kill",), max_play_frames=self.late_boss_max_play_frames,
+            )
+
+        if bucket == 5:
+            # Boss: The Memory Hog (depth 4/5)
+            layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+            depth = 4 if rng.random() < 0.65 else 5
+            return TestRoom(
+                depth=depth, boss="memory_hog", layout=layout, door=door,
+                player=self._f45_boss_player(rng, scaffold_prob=self.boss_scaffold_prob),
+                end_on=("boss_kill",), max_play_frames=self.late_boss_max_play_frames,
+            )
+
+        if bucket == 6:
+            # Geodesic nav across depths 1-5 (heavy pit_island / rock_bands mazes to slash deep-floor timeouts)
+            depth = int(rng.choice([1, 2, 3, 4, 5]))
+            if rng.random() < 0.75:
+                self._env_nav_mode[env_index] = "cleared_nav"
+                lay_roll = float(rng.random())
+                if lay_roll < self.maze_nav_prob:
+                    layout = str(MAZE_NAV_LAYOUTS[int(rng.integers(0, len(MAZE_NAV_LAYOUTS)))])
+                elif lay_roll < 0.85:
+                    layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+                else:
+                    layout = str(SPECIAL_LAYOUTS[int(rng.integers(0, len(SPECIAL_LAYOUTS)))])
+                    self._env_special_nav[env_index] = True
+                max_hp = int(rng.choice([6, 6, 8, 10]))
+                hp = int(rng.integers(1, max_hp + 1))
+                nav_player = Player(
+                    health=hp, max_health=max_hp,
+                    guardrails=int(rng.choice([0, 0, 1, 2])),
+                    credits=int(rng.integers(0, 20)),
+                    pushes=int(rng.integers(0, 4)),
+                    approvals=int(rng.integers(0, 3)),
+                )
+                return TestRoom(
+                    depth=depth, enemies=(), layout=layout, door=door,
+                    player=self._augment_player(rng, nav_player, allow_passive=True),
+                    end_on=(), max_play_frames=self.nav_max_play_frames,
+                )
+            self._env_nav_mode[env_index] = "contested_nav"
+            layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+            c_depth = 4 if rng.random() < 0.5 else 5
+            pool = FLOOR4_ENEMIES if c_depth == 4 else FLOOR5_ENEMIES
+            w_pool = FLOOR4_ENEMY_WEIGHTS if c_depth == 4 else FLOOR5_ENEMY_WEIGHTS
+            n_en = int(rng.integers(1, 4))
+            en_list = [str(rng.choice(pool, p=w_pool)) for _ in range(n_en)]
+            if all(e == "trojan" for e in en_list):
+                en_list[0] = "rate_limiter"
+            return TestRoom(
+                depth=c_depth, enemies=tuple(en_list), layout=layout, door=door,
+                player=self._augment_player(rng, None, allow_passive=True),
+                end_on=("room_clear",), max_play_frames=self.max_play_frames,
+            )
+
+        # Bucket 7: Cleared-room BOMB_POINT across depths 1-5
+        self._env_nav_mode[env_index] = "bomb"
+        depth = int(rng.choice([1, 2, 3, 4, 5]))
+        lay_roll = float(rng.random())
+        if lay_roll < 0.45:
+            layout = str(OBSTACLE_LAYOUTS[int(rng.integers(0, len(OBSTACLE_LAYOUTS)))])
+        elif lay_roll < 0.80:
+            layout = str(MAZE_NAV_LAYOUTS[int(rng.integers(0, len(MAZE_NAV_LAYOUTS)))])
+        else:
+            layout = str(LIGHT_LAYOUTS[int(rng.integers(0, len(LIGHT_LAYOUTS)))])
+        max_hp = int(rng.choice([6, 6, 8, 10]))
+        hp = int(rng.integers(2, max_hp + 1))
+        bomb_player = Player(
+            health=hp, max_health=max_hp,
+            guardrails=int(rng.choice([0, 0, 1, 2])),
+            credits=int(rng.integers(0, 20)),
+            pushes=int(rng.choice([1, 2, 2, 3])),
+            approvals=int(rng.integers(0, 3)),
+        )
+        return TestRoom(
+            depth=depth, enemies=(), layout=layout, door=door,
+            player=self._augment_player(rng, bomb_player, allow_passive=True),
+            end_on=(), max_play_frames=self.bomb_max_play_frames,
+        )
+
+
 def make_task(name: str, reward_cfg: RewardConfig | None = None, **kwargs: Any) -> BaseCombatTask:
-    """Create a Goal 0 / Goal 1 / Goal 2 / Goal 3 training task by short name."""
+    """Create a Goal 0 / Goal 1 / Goal 2 / Goal 3 / Goal 4 training task by short name."""
     if name == "single_bug":
         return SingleBugTask(reward_cfg=reward_cfg, **kwargs)
     if name == "goal0_mix":
@@ -2001,4 +2293,6 @@ def make_task(name: str, reward_cfg: RewardConfig | None = None, **kwargs: Any) 
         return Goal2Floor2Task(reward_cfg=reward_cfg, **kwargs)
     if name == "goal3_floor3":
         return Goal3Floor3Task(reward_cfg=reward_cfg, **kwargs)
+    if name == "goal4_floor45":
+        return Goal4Floor45Task(reward_cfg=reward_cfg, **kwargs)
     return FixedScenarioCombatTask(name, reward_cfg=reward_cfg)

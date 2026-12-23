@@ -467,7 +467,11 @@ def train_ppo(
         if total_chunks < cfg.num_minibatches:
             raise ValueError(f"total_chunks ({total_chunks}) < num_minibatches ({cfg.num_minibatches})")
 
-        obs_keys = list(OBS_KEYS_REQUIRED) + (["items", "item_mask"] if m_cfg.use_items else [])
+        obs_keys = (
+            list(OBS_KEYS_REQUIRED)
+            + (["items", "item_mask"] if m_cfg.use_items else [])
+            + (["tile_hazard"] if m_cfg.num_tile_hazards > 0 and "tile_hazard" in env.single_observation_space.spaces else [])
+        )
         obs, info = env.reset(seed=cfg.seed)
         has_goal_task = bool(getattr(train_task, "supports_macro_goal", False))
         if has_goal_task and hasattr(train_task, "goal_grid_mode"):

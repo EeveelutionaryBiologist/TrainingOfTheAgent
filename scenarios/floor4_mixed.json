@@ -1,0 +1,15 @@
+{
+  "description": "Floor 4 Dependency Hell mixed combat room: Scope Creep, Honeypot, and Rolling Release in a generated layout (fair obs_v8).",
+  "kind": "test_room",
+  "depth": 4,
+  "layout": "generated",
+  "enemies": [
+    "scope_creep",
+    "honeypot",
+    "rolling_release"
+  ],
+  "endOn": [
+    "room_clear"
+  ],
+  "maxPlayFrames": 3600
+}

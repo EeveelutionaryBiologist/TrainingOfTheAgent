@@ -1,0 +1,15 @@
+{
+  "description": "Floor 5 Production mixed combat room: Rate Limiter, Port Scanner (+ ports), and Trojan in a generated layout (fair obs_v8).",
+  "kind": "test_room",
+  "depth": 5,
+  "layout": "generated",
+  "enemies": [
+    "rate_limiter",
+    "port_scanner",
+    "trojan"
+  ],
+  "endOn": [
+    "room_clear"
+  ],
+  "maxPlayFrames": 3600
+}

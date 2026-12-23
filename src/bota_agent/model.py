@@ -66,7 +66,7 @@ H_ENEMIES_TOT, H_SHOTS_TOT, H_PICKUPS_TOT, H_ITEMS_TOT = 7, 8, 9, 10
 _SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schema"
 
 
-def load_obs_vocab(obs_id: str = "v7") -> dict[str, list[str]]:
+def load_obs_vocab(obs_id: str = "v8") -> dict[str, list[str]]:
     """Load the frozen observation vocabulary from `schema/obs_<id>.json`."""
     path = _SCHEMA_DIR / f"obs_{obs_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -112,9 +112,10 @@ class ModelConfig:
     d_trunk: int = 256
     gru_update_bias: float = 1.0      # PyTorch GRU z-gate bias (+1.0 -> z0 ~= 0.73)
 
-    # Vocabulary sizes (defaults match schema/obs_v7.json; override from `env.obs_vocab` for future versions)
-    num_sprites: int = 60             # excluding index 0 ("none")
+    # Vocabulary sizes (defaults match schema/obs_v8.json; override from `env.obs_vocab` for future versions)
+    num_sprites: int = 75             # excluding index 0 ("none")
     num_tile_classes: int = 9
+    num_tile_hazards: int = 0         # 0 for obs_v2..v7 (legacy); 2 for obs_v8 (mem_warn, mem_spike)
     num_prop_kinds: int = 5           # excluding 0 ("none")
     num_door_kinds: int = 6           # excluding 0 ("none")
     num_active_items: int = 5         # excluding 0 ("none")
@@ -131,6 +132,7 @@ class ModelConfig:
         kw: dict[str, Any] = {
             "num_sprites": len(sprites),
             "num_tile_classes": len(vocab["tile_classes"]),
+            "num_tile_hazards": len(vocab.get("tile_hazards", ())),
             "num_prop_kinds": len(vocab["prop_kinds"]),
             "num_door_kinds": len(vocab["door_kinds"]),
             "num_active_items": len(vocab["active_items"]),
@@ -413,7 +415,7 @@ class GridEncoder(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.prop_classes = cfg.num_prop_kinds + 1
-        in_ch = cfg.num_tile_classes + self.prop_classes + 1 + 3 + (1 if cfg.use_goal_grid else 0)  # 19 or 20
+        in_ch = cfg.num_tile_classes + self.prop_classes + 1 + 3 + (1 if cfg.use_goal_grid else 0) + cfg.num_tile_hazards
 
         self.conv = nn.Sequential(
             nn.Conv2d(in_ch, 32, kernel_size=3, padding=1),
@@ -449,6 +451,7 @@ class GridEncoder(nn.Module):
         tile_damaged: torch.Tensor,
         player_xy: torch.Tensor,
         goal_grid: torch.Tensor | None = None,
+        tile_hazard: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns `(local_grid, global_grid)`, each `(B, d_grid)`."""
         b = tiles.shape[0]
@@ -474,8 +477,18 @@ class GridEncoder(nn.Module):
             else:
                 gg = player_xy.new_zeros((b, 1, GRID_ROWS, GRID_COLS), dtype=dtype)
             parts.append(gg)
+        if self.cfg.num_tile_hazards > 0:
+            if tile_hazard is not None:
+                hz_oh = F.one_hot(
+                    tile_hazard.long().clamp(0, self.cfg.num_tile_hazards),
+                    self.cfg.num_tile_hazards + 1,
+                )
+                hz = hz_oh[..., 1:].permute(0, 3, 1, 2).to(dtype)
+            else:
+                hz = player_xy.new_zeros((b, self.cfg.num_tile_hazards, GRID_ROWS, GRID_COLS), dtype=dtype)
+            parts.append(hz)
 
-        grid_in = torch.cat(parts, dim=1)                               # (B, 19 or 20, 9, 15)
+        grid_in = torch.cat(parts, dim=1)                               # (B, 19..22, 9, 15)
         feat = self.conv(grid_in)                                       # (B, d_grid, 9, 15)
 
         # Bilinear sample at player's exact continuous room position (px, py).
@@ -765,6 +778,7 @@ class ControlNet(nn.Module):
             tile_damaged=obs["tile_damaged"],
             player_xy=player[:, :2],
             goal_grid=goal_grid,
+            tile_hazard=obs.get("tile_hazard"),
         )
         ent_feat = self.entity_enc(
             player_kin=player[:, :4],
@@ -972,6 +986,8 @@ def obs_to_torch(obs: Mapping[str, np.ndarray], device: torch.device, include_it
         else:
             t = t.to(device=device, dtype=torch.float32, non_blocking=True)
         out[k] = t
+    if "tile_hazard" in obs:
+        out["tile_hazard"] = torch.from_numpy(np.ascontiguousarray(obs["tile_hazard"])).to(device=device, dtype=torch.uint8, non_blocking=True)
     if include_items and "items" in obs and "item_mask" in obs:
         out["items"] = torch.from_numpy(np.ascontiguousarray(obs["items"])).to(device=device, dtype=torch.uint8, non_blocking=True)
         out["item_mask"] = torch.from_numpy(np.ascontiguousarray(obs["item_mask"])).to(device=device, dtype=torch.bool, non_blocking=True)

@@ -1,4 +1,4 @@
-# Observation spec, version 7
+# Observation spec, version 8
 
 Status: version 1 built 2026-11-16 and reviewed 2026-11-18; version 2 carried out that review; version 3 (2026-12-10)
 adds reviewed views for `flaky_test`, `spaghetti_code`, `microservice`, and `monolith`; version 4 (2026-12-13) adds
@@ -10,8 +10,13 @@ version 6 (2026-12-21) completes **100% of Floor 2 (Legacy Codebase)** by adding
 `TermsNotice`, 12 clauses in `vocab.terms_clauses`);
 version 7 (2026-12-22) completes **100% of Floor 3 (Forgotten Branches)** by adding `cherry_pick`, `stale_branch`,
 `detached_head` + `detached_head_tag`, `orphan_commit`, and `octopus_merge` + `octo_arm` tips (`num_sprites: 47 → 60`,
-byte layout unchanged at `8,196` B/env).
-Code: `js/core/observe.js`. Frozen layout: `schema/obs_v7.json` (`obs_v1.json`–`obs_v6.json` are kept as records).
+byte layout unchanged at `8,196` B/env);
+version 8 (2026-12-22) completes **100% of Floor 4 (Dependency Hell) & Floor 5 (Production)** by adding `scope_creep`,
+`honeypot`, `rolling_release` (+ `_open`), `rate_limiter`, `port_scanner` + `port_scanner_port`, `trojan` (disguised
+in `tiles`/`tile_prop` until revealed, strict §3.3), `friday_deploy` (+ `_hot`), `reviewer` (+ `_angry`), `memory_hog`
+(+ `_frag`, `shot_bit`), and `tile_hazard` (`9 × 15` u1: `0 = none`, `1 = mem_warn`, `2 = mem_spike` for Memory Hog's
+`ReservedMemory` floor spikes; `num_sprites: 60 → 75`, `8,328` B/env).
+Code: `js/core/observe.js`. Frozen layout: `schema/obs_v8.json` (`obs_v1.json`–`obs_v7.json` are kept as records).
 Tests: `js/test/observe.test.js` (what it may contain), `tests/test_observation.py` (transport).
 
 ## The rule and how it is enforced
@@ -48,6 +53,7 @@ hearts. Type indices start at 1; 0 means none. Nothing is normalised; that is th
 | `pickups`, `pickup_mask` | 16 × 14, 16 | things on the floor (pickups, pedestals incl. Terms, trapdoor, pipe, disguised mimics), nearest first |
 | `familiars`, `familiar_mask` | 16 × 8, 16 | active familiars (`Duck`, `UnitTest`), nearest first |
 | `tiles` | 9 × 15 | tile class as drawn |
+| `tile_hazard` | 9 × 15 | dynamic floor hazard overlay (`0 = none`, `1 = mem_warn`, `2 = mem_spike`) |
 | `tile_prop`, `tile_damaged` | 9 × 15 each | kind of destructible prop on a tile, and whether it shows damage |
 | `doors` | 4 × 5 | per side (up, right, down, left): present, kind, locked, closed, crack |
 | `minimap` | 5 × 7 × 8 | the minimap window around the current room |

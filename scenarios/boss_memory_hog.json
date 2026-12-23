@@ -1,0 +1,11 @@
+{
+  "description": "The Memory Hog boss fight on floor 4 (Dependency Hell) in special_pillars (fair obs_v8).",
+  "kind": "test_room",
+  "depth": 4,
+  "boss": "memory_hog",
+  "layout": "special_pillars",
+  "endOn": [
+    "boss_kill"
+  ],
+  "maxPlayFrames": 9000
+}

@@ -1,0 +1,7 @@
+{
+  "description": "Sequential 5-floor run (Floor 1 -> Floor 5 trapdoor) on 500 fixed seeds under fair obs_v8.",
+  "scenario": "full_run_f1_f5",
+  "seed_prefix": "EVAL-F15-",
+  "episodes": 500,
+  "success": ["floor_exit"]
+}

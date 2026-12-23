@@ -29,11 +29,11 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const ID = 'v7';
-  const VERSION = 7;
+  const ID = 'v8';
+  const VERSION = 8;
   const FPS = 60;
 
-  // ---- vocabularies (frozen for version 7; index 0 always means "none") -------------------------------------
+  // ---- vocabularies (frozen for version 8; index 0 always means "none") -------------------------------------
   // Entity types are the names of the sprites the game draws, so "type" is what is on screen by construction.
   const SPRITES = [
     'enemy_bug', 'enemy_null_pointer', 'enemy_memory_leak', 'enemy_leaklet',
@@ -56,8 +56,15 @@
     'enemy_detached_head_tag', 'enemy_detached_head_tag_glow',
     'enemy_orphan_commit',
     'boss_octopus_merge', 'boss_octopus_merge_tip',
+    'enemy_scope_creep', 'enemy_honeypot', 'enemy_rolling_release', 'enemy_rolling_release_open',
+    'enemy_rate_limiter', 'enemy_port_scanner', 'enemy_port_scanner_port', 'enemy_trojan',
+    'boss_friday_deploy', 'boss_friday_deploy_hot',
+    'boss_reviewer', 'boss_reviewer_angry',
+    'boss_memory_hog', 'boss_memory_hog_frag',
+    'shot_bit',
   ];
   const TELEGRAPH_KINDS = ['windup', 'ring', 'target'];
+  const TILE_HAZARDS = ['mem_warn', 'mem_spike'];
   const ITEM_KINDS = ['passive', 'active'];
   const TERMS_CLAUSES = ['4.2', '7.1', '9.3', '12.8', '15.4', '18.6', '2.1', '3.7', '11.2', '14.9', '21.5', '30.0'];
   const DOOR_KINDS = ['normal', 'boss', 'treasure', 'shop', 'terms', 'secret'];
@@ -105,6 +112,13 @@
     detached_head_tag: { sprite: 'enemy_detached_head_tag', altSprites: ['enemy_detached_head_tag_glow'], behavior: 'detached_tag', customDraw: 'draw' },
     orphan_commit: { sprite: 'enemy_orphan_commit', behavior: 'orphan', customDraw: 'draw' },
     octo_arm: { sprite: 'boss_octopus_merge_tip', behavior: 'octo_arm', customDraw: 'draw' },
+    scope_creep: { sprite: 'enemy_scope_creep', behavior: 'grow', customDraw: null },
+    honeypot: { sprite: 'enemy_honeypot', behavior: 'honeypot', customDraw: 'draw' },
+    rolling_release: { sprite: 'enemy_rolling_release', altSprites: ['enemy_rolling_release_open'], behavior: 'rolling_release', customDraw: 'draw' },
+    rate_limiter: { sprite: 'enemy_rate_limiter', behavior: 'rate_limiter', customDraw: 'draw' },
+    port_scanner: { sprite: 'enemy_port_scanner', behavior: 'port_scanner', customDraw: 'draw' },
+    port_scanner_port: { sprite: 'enemy_port_scanner_port', behavior: 'scanner_port', customDraw: 'draw' },
+    trojan: { sprite: 'enemy_trojan', behavior: 'trojan', customDraw: 'draw' },
   };
   const REVIEWED_BOSSES = {
     monolith: { sprite: 'boss_monolith', phase2Sprite: 'boss_monolith_cracked', behavior: 'monolith' },
@@ -112,6 +126,9 @@
     stakeholder: { sprite: 'boss_stakeholder', phase2Sprite: 'boss_stakeholder_angry', behavior: 'stakeholder' },
     rogue_swarm: { sprite: 'boss_rogue_swarm', memberSprites: ['boss_rogue_agent_a', 'boss_rogue_agent_b', 'boss_rogue_agent_c', 'boss_rogue_agent_d'], behavior: 'rogue_swarm' },
     octopus_merge: { sprite: 'boss_octopus_merge', behavior: 'octopus_merge' },
+    friday_deploy: { sprite: 'boss_friday_deploy', phase2Sprite: 'boss_friday_deploy_hot', behavior: 'friday_deploy' },
+    reviewer: { sprite: 'boss_reviewer', phase2Sprite: 'boss_reviewer_angry', behavior: 'reviewer' },
+    memory_hog: { sprite: 'boss_memory_hog', phase2Sprite: 'boss_memory_hog_frag', behavior: 'memory_hog' },
   };
 
   // ---- layout -------------------------------------------------------------------------------------------------
@@ -147,6 +164,7 @@
     { name: 'tiles', dtype: 'u1', shape: [ROWS, COLS] },
     { name: 'tile_prop', dtype: 'u1', shape: [ROWS, COLS] },
     { name: 'tile_damaged', dtype: 'u1', shape: [ROWS, COLS] },
+    { name: 'tile_hazard', dtype: 'u1', shape: [ROWS, COLS] },
     { name: 'doors', dtype: 'u1', shape: [4, DOOR.length], columns: DOOR },
     { name: 'minimap', dtype: 'u1', shape: [MAP_H, MAP_W, MINIMAP.length], columns: MINIMAP },
     { name: 'enemy_mask', dtype: 'u1', shape: [CAP.enemies] },
@@ -172,6 +190,7 @@
       sprites: SPRITES, door_kinds: DOOR_KINDS, door_dirs: DOOR_DIRS, prop_kinds: PROP_KINDS, active_items: ACTIVE_ITEMS,
       passive_items: PASSIVE_ITEMS, bosses: BOSSES, map_icons: MAP_ICONS, scan_types: SCAN_TYPES, tile_classes: TILE_CLASSES, facings: FACINGS,
       telegraph_kinds: TELEGRAPH_KINDS,
+      tile_hazards: TILE_HAZARDS,
       item_kinds: ITEM_KINDS,
       terms_clauses: TERMS_CLAUSES,
       map_states: ['none', 'seen', 'visited', 'current'],
@@ -180,7 +199,7 @@
       enemies: Object.keys(ENEMIES),
       bosses: Object.keys(REVIEWED_BOSSES),
       projectiles: ['Projectile', 'Bomb'],
-      pickups: ['Pickup', 'Pedestal', 'TermsNotice', 'Trapdoor', 'Pipe'],
+      pickups: ['Pickup', 'Pedestal', 'TermsNotice', 'Trapdoor', 'Pipe', 'ReservedMemory'],
       props: PROP_KINDS,
       familiars: ['Duck', 'UnitTest'],
     },
@@ -507,6 +526,21 @@
             pickups.push(e);
             continue;
           }
+          // Trojan (REQUIREMENTS §3.3): while disguised it is drawn identically to a room prop at tile center
+          // and must appear ONLY in `tiles`/`tile_prop` (never in `enemies` or `hud.enemies_total`).
+          if (e.id === 'trojan' && e.state && e.state.mode === 'disguised') {
+            const tc = Math.floor(e.x / B.C.TILE), tr = Math.floor(e.y / B.C.TILE);
+            if (tc >= 0 && tc < COLS && tr >= 0 && tr < ROWS) {
+              const pkind = index1(PROP_KINDS, e.state.kind);
+              if (!pkind) this._flag(`prop:${e.state.kind}`);
+              else {
+                tiles[tr * COLS + tc] = T.PROP;
+                f.tile_prop[tr * COLS + tc] = pkind;
+                f.tile_damaged[tr * COLS + tc] = 0;
+              }
+            }
+            continue;
+          }
           // Octopus Merge inner arm segments draw no sprite of their own (only tips draw `boss_octopus_merge_tip`).
           if (e.id === 'octo_arm' && !(e.state && e.state.tip)) continue;
         }
@@ -602,6 +636,62 @@
               out[at + E.telegraph_kind] = T_TEL_RING;
               out[at + E.telegraph] = 1;
             }
+          } else if (e.id === 'friday_deploy') {
+            // Friday Deploy (boss.js draw): squash on bounce, dashed line + target ring on rollbackTell, hotfix ring on rollback
+            out[at + E.scale] = s.squash > 0 ? 1 + s.squash * 0.6 : 1;
+            if (s.mode === 'rollbackTell' && s.rb) {
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / 0.8));
+              out[at + E.tx] = s.rb.x;
+              out[at + E.ty] = s.rb.y;
+            } else if (s.mode === 'rollback' && s.rb) {
+              const dur = Math.max(1e-6, s.dur || 0.6);
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / dur));
+              out[at + E.tx] = s.rb.x;
+              out[at + E.ty] = s.rb.y;
+            }
+          } else if (e.id === 'reviewer') {
+            // The Antagonistic Reviewer (boss.js draw): laser aim/lock/fire from mouth (y + 26), REJECTED stamp target rings,
+            // nitpick wall "!", enrage glow
+            if (s.mode === 'laserAim' || s.mode === 'laserLock' || s.mode === 'laserFire') {
+              const aimDur = s.phase === 2 ? 0.8 : 1.0;
+              const mx = e.x, my = e.y + 26;
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = s.mode === 'laserAim' ? Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / aimDur)) : 1;
+              out[at + E.tx] = mx + Math.cos(s.aim || 0) * 320;
+              out[at + E.ty] = my + Math.sin(s.aim || 0) * 320;
+            } else if (Array.isArray(s.stamps) && s.stamps.length) {
+              let best = null, bestD = Infinity;
+              for (const st of s.stamps) {
+                if (st.hit) continue;
+                const d = (st.x - p.x) * (st.x - p.x) + (st.y - p.y) * (st.y - p.y);
+                if (d < bestD) { bestD = d; best = st; }
+              }
+              if (best) {
+                out[at + E.telegraph_kind] = T_TEL_RING;
+                out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, best.t) / Math.max(1e-6, best.dur || 1.0)));
+                out[at + E.tx] = best.x;
+                out[at + E.ty] = best.y;
+              }
+            } else if (s.mode === 'enrage' || (s.mode === 'wall' && s.firstTell)) {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = 1;
+            }
+          } else if (e.id === 'memory_hog') {
+            // The Memory Hog (boss-memory-hog.js draw): Page Fault aim beam, Quill Dump rays, malloc/gcWarn spines
+            if (s.mode === 'aim') {
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, s.dur || 0.95)));
+              out[at + E.tx] = e.x + Math.cos(s.aim || 0) * 320;
+              out[at + E.ty] = e.y + Math.sin(s.aim || 0) * 320;
+            } else if (s.mode === 'dump') {
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, s.dur || 0.85)));
+            } else if (s.mode === 'gcWarn' || s.mode === 'malloc' || s.mode === 'phase') {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = 1;
+            }
           }
         } else {
           const eview = ENEMY_VIEW.get(e.id);
@@ -610,9 +700,21 @@
             spType = (e.state && e.state.angry > 0) ? SPRITE_INDEX.get('enemy_cherry_pick_angry') : SPRITE_INDEX.get('enemy_cherry_pick');
           } else if (e.id === 'detached_head_tag') {
             spType = (e.state && e.state.warn) ? SPRITE_INDEX.get('enemy_detached_head_tag_glow') : SPRITE_INDEX.get('enemy_detached_head_tag');
+          } else if (e.id === 'rolling_release' && e.state && e.state.mode === 'open') {
+            spType = SPRITE_INDEX.get('enemy_rolling_release_open');
           }
           out[at + E.type] = spType;
-          out[at + E.scale] = e.scale * (e.sizeMult || 1);
+          let sc = e.scale * (e.sizeMult || 1);
+          if (e.id === 'rolling_release' && e.state && e.state.mode === 'open') {
+            const openDur = (e.params && e.params.open) || 2.0;
+            const k = Math.max(0, Math.min(1, (openDur - Math.max(0, e.state.t)) / 0.15));
+            sc = 0.8 + 0.2 * k;
+          } else if (e.id === 'port_scanner_port' && e.state) {
+            const alive = !!(e.state.owner && !e.state.owner.dead);
+            const k = alive ? 1 : Math.max(0, 1 - (e.state.closeT || 0) / 0.4);
+            sc = 0.6 + 0.4 * k;
+          }
+          out[at + E.scale] = sc;
           const appear = e.spawnDelay > 0 ? 1 - e.spawnDelay / 0.5 : 1;      // fades in while it wakes up
           let alpha = e.alpha * Math.max(0, Math.min(1, 0.3 + 0.7 * appear));
           if (e.id === 'loop_segment' || e.id === 'octo_arm') {
@@ -626,6 +728,11 @@
               const k = Math.max(0, e.state.life / fadeAt);
               alpha *= (0.35 + 0.65 * k) * (Math.floor(e.t * 8) % 2 ? 1 : 0.55);
             }
+          } else if (e.id === 'port_scanner' && e.state && (e.state.mode === 'travel' || e.state.mode === 'tell')) {
+            alpha = 0.5;                                                     // underground packet / ping indicator
+          } else if (e.id === 'port_scanner_port' && e.state) {
+            const alive = !!(e.state.owner && !e.state.owner.dead);
+            alpha = alive ? 1 : Math.max(0, 1 - (e.state.closeT || 0) / 0.4);
           }
           out[at + E.alpha] = alpha;
           const isZombieDown = e.id === 'zombie_process' && e.state && e.state.down > 0;
@@ -739,6 +846,91 @@
               out[at + E.telegraph_kind] = T_TEL_WINDUP;
               out[at + E.telegraph] = Math.max(0, Math.min(1, e.state.glow));
             }
+          } else if (e.id === 'scope_creep' && e.state && e.state.tell > 0) {
+            // Scope Creep (enemy.js grow): pulsing body right before 6-shot ring
+            out[at + E.telegraph_kind] = T_TEL_RING;
+            out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - e.state.tell / 0.45));
+          } else if (e.id === 'honeypot' && e.state) {
+            // Honeypot (enemy.js draw): lid pop + "!" on tell; active funnel + jaw target ring on pull
+            const s = e.state, P = e.params || {};
+            if (s.mode === 'tell') {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, P.tell || 0.7)));
+            } else if (s.mode === 'pull') {
+              const biteTell = P.biteTell || 0.5;
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = s.t <= biteTell
+                ? Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, biteTell)))
+                : 0.35;
+              out[at + E.tx] = e.x;
+              out[at + E.ty] = e.y + (s.t <= biteTell ? 4 : 0);
+            }
+          } else if (e.id === 'rolling_release' && e.state) {
+            // Rolling Release (enemy.js draw): dashed arrow on aim, radial rays + glow on quake
+            const s = e.state, P = e.params || {};
+            if (s.mode === 'aim') {
+              const k = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, P.aim || 0.7)));
+              const a = Math.atan2(s.dy || 1, s.dx || 1), len = e.r + 6 + 50 + 70 * k;
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = k;
+              out[at + E.tx] = e.x + Math.cos(a) * len;
+              out[at + E.ty] = e.y + Math.sin(a) * len;
+            } else if (s.mode === 'quake') {
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, P.quake || 0.6)));
+            }
+          } else if (e.id === 'rate_limiter' && e.state) {
+            // Rate Limiter (enemy.js draw): cyan aim line on aim, amber 429 Retry-After ring on throttled
+            const s = e.state, P = e.params || {};
+            if (s.mode === 'aim') {
+              const k = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, P.aim || 0.6)));
+              const ang = Math.atan2(p.y - e.y, p.x - e.x);
+              const len = Math.min(240, Math.hypot(p.x - e.x, p.y - e.y));
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = k;
+              out[at + E.tx] = e.x + Math.cos(ang) * len;
+              out[at + E.ty] = e.y + Math.sin(ang) * len;
+            } else if (s.mode === 'throttled') {
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, Math.max(0, s.t) / Math.max(1e-6, P.throttle || 2.5)));
+            }
+          } else if (e.id === 'port_scanner' && e.state) {
+            // Port Scanner (enemy.js draw): scan line to port on travel, target ring on tell, aim line on aim
+            const s = e.state, P = e.params || {};
+            const port = s.idx >= 0 && s.ports ? s.ports[s.idx] : null;
+            if (s.mode === 'travel' && port && !port.dead) {
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = 1;
+              out[at + E.tx] = port.x;
+              out[at + E.ty] = port.y;
+            } else if (s.mode === 'tell') {
+              out[at + E.telegraph_kind] = T_TEL_RING;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, P.tell || 0.7)));
+              out[at + E.tx] = e.x;
+              out[at + E.ty] = e.y + 4;
+            } else if (s.mode === 'aim') {
+              out[at + E.telegraph_kind] = T_TEL_TARGET;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, s.t) / Math.max(1e-6, P.aim || 0.55)));
+              out[at + E.tx] = e.x + Math.cos(s.aimA || 0) * 200;
+              out[at + E.ty] = e.y + Math.sin(s.aimA || 0) * 200;
+            }
+          } else if (e.id === 'port_scanner_port' && e.state) {
+            // Port Scanner floor socket (enemy.js draw): lit cyan LED when scanner is here or en route
+            const o = e.state.owner, os = o && !o.dead ? o.state : null;
+            const mine = !!(os && os.ports && os.ports[os.idx] === e);
+            if (mine && (os.mode === 'travel' || os.mode === 'tell' || os.mode === 'rise' || os.mode === 'aim' || os.mode === 'linger' || os.mode === 'dive')) {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = 1;
+            }
+          } else if (e.id === 'trojan' && e.state) {
+            // Trojan (enemy-trojan.js draw): wobbling + "!" on reveal, magenta hatch glow before 3-shot fan
+            if (e.state.mode === 'reveal') {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - Math.max(0, e.state.t) / 0.6));
+            } else if (e.state.tell > 0) {
+              out[at + E.telegraph_kind] = T_TEL_WINDUP;
+              out[at + E.telegraph] = Math.max(0, Math.min(1, 1 - e.state.tell / 0.55));
+            }
           }
         }
       }
@@ -776,6 +968,15 @@
         if (c === B.TermsNotice) {
           // Pure UI overlay popup for a Terms pedestal; its visible state is merged into that Pedestal row (§3.3)
           if (q.pd) termsNotices.set(q.pd, q);
+          continue;
+        }
+        if (q.reservedMemory && q.cells) {
+          // Memory Hog ReservedMemory floor overlay (boss-memory-hog.js draw): tile_mem_zero (1) / tile_mem_one (2)
+          for (const cell of q.cells.values()) {
+            if (cell.c < 0 || cell.c >= COLS || cell.r < 0 || cell.r >= ROWS) continue;
+            if (cell.st === 'tell') f.tile_hazard[cell.r * COLS + cell.c] = 1;
+            else if (cell.st === 'on') f.tile_hazard[cell.r * COLS + cell.c] = 2;
+          }
           continue;
         }
         if (c === B.Pedestal) {

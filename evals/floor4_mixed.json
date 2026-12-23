@@ -1,0 +1,7 @@
+{
+  "description": "Floor 4 Dependency Hell mixed combat suite (scope_creep, honeypot, rolling_release) on 500 fixed seeds under fair obs_v8.",
+  "scenario": "floor4_mixed",
+  "seed_prefix": "EVAL-F4M-",
+  "episodes": 500,
+  "success": ["room_clear"]
+}

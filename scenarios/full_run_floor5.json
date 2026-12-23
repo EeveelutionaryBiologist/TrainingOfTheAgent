@@ -1,0 +1,9 @@
+{
+  "description": "Complete floor 5 (Production) run ending when the player takes the trapdoor, or after 20 minutes (fair obs_v8).",
+  "kind": "full_run",
+  "depth": 5,
+  "endOn": [
+    "floor_exit"
+  ],
+  "maxPlayFrames": 72000
+}

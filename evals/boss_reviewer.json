@@ -1,0 +1,7 @@
+{
+  "description": "Floor 4-5 boss suite: The Antagonistic Reviewer (depth 4, special_pillars) on 500 fixed seeds under fair obs_v8.",
+  "scenario": "boss_reviewer",
+  "seed_prefix": "EVAL-RV-",
+  "episodes": 500,
+  "success": ["boss_kill"]
+}
