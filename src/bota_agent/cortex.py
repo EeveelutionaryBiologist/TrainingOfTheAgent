@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
@@ -420,6 +421,8 @@ class _TwoLayerState:
     room_entry_clock: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
     goal_grid_cache: list[tuple[Any, np.ndarray] | None] = field(default_factory=list)
     decision_log: list[dict[str, Any]] = field(default_factory=list)
+    episode_events: list[list[dict[str, Any]]] = field(default_factory=list)
+    current_frames: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     cortex_calls: int = 0
     trigger_counts: dict[str, int] = field(default_factory=dict)
 
@@ -479,6 +482,8 @@ class TwoLayerPolicy(Policy):
             episode_keys=[None] * n_envs,
             room_entry_clock=np.zeros(n_envs, dtype=np.float64),
             goal_grid_cache=[None] * n_envs,
+            episode_events=[[] for _ in range(n_envs)],
+            current_frames=np.zeros(n_envs, dtype=np.int64),
         )
 
     def reset(self, state: _TwoLayerState, mask: np.ndarray, episode_keys: Sequence[Any]) -> _TwoLayerState:
@@ -496,7 +501,11 @@ class TwoLayerPolicy(Policy):
             state.episode_keys[i] = episode_keys[i]
             state.room_entry_clock[i] = 0.0
             state.goal_grid_cache[i] = None
+            state.episode_events[i] = []
         return state
+
+    def observe_frames(self, state: _TwoLayerState, frames: np.ndarray) -> None:
+        state.current_frames = np.asarray(frames, dtype=np.int64)
 
     @torch.no_grad()
     def act(self, obs: Mapping[str, np.ndarray], state: _TwoLayerState) -> tuple[np.ndarray, _TwoLayerState]:
@@ -508,7 +517,14 @@ class TwoLayerPolicy(Policy):
         for i in range(n):
             single_obs = {k: v[i] for k, v in obs.items()}
             hip = state.hippocampi[i]
+            frame_i = int(state.current_frames[i]) if i < len(state.current_frames) else int(hip.decision_idx * 4)
             trigger = hip.observe(single_obs)
+            ev_buf = state.episode_events[i]
+            for mem_ev in hip.drain_memory_events():
+                mem_ev["frame"] = frame_i
+                mem_ev["decision"] = int(hip.decision_idx)
+                mem_ev["clock_s"] = round(float(hip.clock_s), 2)
+                ev_buf.append(mem_ev)
 
             # Fair room-relative clock & optional room-entry GRU hidden reset for Cerebellum
             clk = float(obs["hud"][i, H_CLOCK])
@@ -532,8 +548,10 @@ class TwoLayerPolicy(Policy):
                 log_entry: dict[str, Any] = {
                     "seed": state.episode_keys[i],
                     "env_index": int(i),
+                    "frame": frame_i,
                     "decision_idx": int(snap.decision_idx),
                     "clock_s": round(float(snap.clock_s), 2),
+                    "depth": int(snap.depth),
                     "room": [int(snap.current_room[0]), int(snap.current_room[1])],
                     "trigger": trigger.value,
                     "enemies_total": int(snap.current_enemies_total),
@@ -549,6 +567,37 @@ class TwoLayerPolicy(Policy):
                 if isinstance(call_meta, Mapping) and call_meta:
                     log_entry["llm"] = dict(call_meta)
                 state.decision_log.append(log_entry)
+
+                cortex_ev: dict[str, Any] = {
+                    "source": "cortex",
+                    "kind": "decision",
+                    "frame": frame_i,
+                    "decision": int(snap.decision_idx),
+                    "clock_s": round(float(snap.clock_s), 2),
+                    "depth": int(snap.depth),
+                    "room": [int(snap.current_room[0]), int(snap.current_room[1])],
+                    "trigger": trigger.value,
+                    "enemies_total": int(snap.current_enemies_total),
+                    "hp": snap.player.get("health"),
+                    "max_hp": snap.player.get("max_health"),
+                    "intent": decision.intent.to_dict(),
+                }
+                if decision.notes:
+                    cortex_ev["notes"] = decision.notes
+                if isinstance(call_meta, Mapping) and call_meta:
+                    if call_meta.get("thinking"):
+                        cortex_ev["thinking"] = str(call_meta["thinking"])
+                    if call_meta.get("raw"):
+                        cortex_ev["raw"] = str(call_meta["raw"])
+                    cortex_ev["llm"] = {
+                        k: v for k, v in call_meta.items() if k not in ("thinking", "raw")
+                    }
+                ev_buf.append(cortex_ev)
+                for mem_ev in hip.drain_memory_events():
+                    mem_ev["frame"] = frame_i
+                    mem_ev["decision"] = int(hip.decision_idx)
+                    mem_ev["clock_s"] = round(float(hip.clock_s), 2)
+                    ev_buf.append(mem_ev)
 
         # 2. Layer 1 (`Cerebellum`) vectorized 15 Hz motor forward pass
         obs_for_net: Mapping[str, np.ndarray] = obs
@@ -673,3 +722,21 @@ class TwoLayerPolicy(Policy):
     def decision_log(self, state: _TwoLayerState) -> list[dict[str, Any]]:
         """Return all per-decision `Cortex` records logged during this evaluation run."""
         return list(state.decision_log)
+
+    def episode_telemetry(self, state: _TwoLayerState, env_index: int) -> dict[str, Any] | None:
+        """Build a frame-indexed telemetry block for embedding into a replay transcript JSON."""
+        if env_index < 0 or env_index >= len(state.episode_events):
+            return None
+        cortex_obj = state.cortices[env_index]
+        cortex_name = type(cortex_obj).__name__
+        if self.cortex_meta and self.cortex_meta.get("model"):
+            cortex_name = f"{cortex_name} ({self.cortex_meta['model']})"
+        cerebellum_name = Path(self.checkpoint).name if self.checkpoint else f"ControlNet({self.cerebellum.cfg.core})"
+        return {
+            "version": 1,
+            "architecture": "two_layer",
+            "policy": self.name,
+            "cortex": cortex_name,
+            "cerebellum": f"{cerebellum_name} ({self.cerebellum.cfg.core}, {self.cerebellum.parameter_breakdown()['total']:,} params)",
+            "events": list(state.episode_events[env_index]),
+        }

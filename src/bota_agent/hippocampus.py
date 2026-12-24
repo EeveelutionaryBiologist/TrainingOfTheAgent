@@ -502,6 +502,32 @@ class Hippocampus:
         self._last_entry_door: str | None = None
         self.last_room_entered: bool = False
         self.bomb_live: bool = False
+        self._pending_memory_events: list[dict[str, Any]] = []
+        self._mem_seen_cracks: set[tuple[tuple[int, int], str]] = set()
+        self._mem_opened_secrets: set[tuple[tuple[int, int], str]] = set()
+        self._mem_seen_pedestals: set[tuple[tuple[int, int], str]] = set()
+        self._mem_seen_items: list[str] = []
+
+    def _emit_memory(self, op: str, summary: str, **data: Any) -> None:
+        ev: dict[str, Any] = {
+            "source": "hippocampus",
+            "kind": "memory",
+            "op": op,
+            "summary": summary,
+            "depth": int(self.depth),
+            "room": [int(self.current_room[0]), int(self.current_room[1])],
+        }
+        if data:
+            ev["data"] = data
+        self._pending_memory_events.append(ev)
+
+    def drain_memory_events(self) -> list[dict[str, Any]]:
+        """Return and clear memory-write events recorded since the last drain."""
+        if not self._pending_memory_events:
+            return []
+        out = list(self._pending_memory_events)
+        self._pending_memory_events.clear()
+        return out
 
     def _ensure_room(self, coord: tuple[int, int]) -> RoomMemory:
         rm = self.rooms.get(coord)
@@ -703,7 +729,9 @@ class Hippocampus:
                 if state_id == 0 and scan_id == 0:
                     continue
                 coord = (gx + (c - MAP_CENTER_C), gy + (r - MAP_CENTER_R))
+                is_new = coord not in self.rooms
                 rm = self._ensure_room(coord)
+                prev_icon = rm.icon
                 st_name = MAP_STATE_NAMES[state_id] if state_id < len(MAP_STATE_NAMES) else "seen"
                 if st_name in ("visited", "current"):
                     rm.state = "current" if coord == self.current_room else "visited"
@@ -712,6 +740,11 @@ class Hippocampus:
                 icon_name = _vocab_lookup(icons, int(cell[M_ICON]))
                 if icon_name:
                     rm.icon = icon_name
+                if is_new and coord != self.current_room:
+                    tag = f" [{rm.icon}]" if rm.icon else ""
+                    self._emit_memory("room_discovered", f"Mapped room ({coord[0]}, {coord[1]}){tag}", coord=[coord[0], coord[1]], icon=rm.icon or None)
+                elif rm.icon and rm.icon != prev_icon:
+                    self._emit_memory("room_tagged", f"Tagged ({coord[0]}, {coord[1]}) as {rm.icon}", coord=[coord[0], coord[1]], icon=rm.icon)
                 scan_name = _vocab_lookup(scans, scan_id)
                 if scan_name and not bool(cell[M_SCAN_EDGE]):
                     rm.scan = scan_name
@@ -735,6 +768,7 @@ class Hippocampus:
             if rm.state == "current" and coord != self.current_room:
                 rm.state = "visited"
         cur = self._ensure_room(self.current_room)
+        was_cleared = cur.cleared
         cur.state = "current"
         if room_entered or cur.visit_count == 0:
             cur.visit_count += 1
@@ -742,8 +776,30 @@ class Hippocampus:
         cur.pickups = [dict(p) for p in pickups]
         if enemies_total == 0 and not any_combat_closed:
             cur.cleared = True
+            if not was_cleared and not room_entered and cur.visit_count > 0:
+                self._emit_memory("room_cleared", f"Marked room ({self.current_room[0]}, {self.current_room[1]}) cleared")
         elif enemies_total > 0:
             cur.cleared = False
+
+        # Track secret wall cracks / openings & pedestal items spotted in this room
+        for d_name, d_info in doors.items():
+            key = (self.current_room, d_name)
+            if not d_info["present"] and d_info.get("crack") and key not in self._mem_seen_cracks:
+                self._mem_seen_cracks.add(key)
+                self._emit_memory("secret_crack", f"Noted cracked {d_name} wall in ({self.current_room[0]}, {self.current_room[1]})", dir=d_name)
+            elif d_info["present"] and d_info.get("kind") == "secret" and key not in self._mem_opened_secrets:
+                self._mem_opened_secrets.add(key)
+                if key in self._mem_seen_cracks:
+                    self._emit_memory("secret_opened", f"Secret {d_name} doorway opened!", dir=d_name)
+        for pk in pickups:
+            if pk.get("type") == "pedestal" and pk.get("item_kind") in ("passive", "active"):
+                slug = str(pk.get("item_id") or pk.get("item_name") or "item")
+                pkey = (self.current_room, slug)
+                if pkey not in self._mem_seen_pedestals:
+                    self._mem_seen_pedestals.add(pkey)
+                    name = pk.get("item_name", slug)
+                    extra = f" ({pk['price']}c)" if pk.get("price") else (" (Terms)" if pk.get("terms") else "")
+                    self._emit_memory("item_seen", f"Pedestal spotted: {name}{extra}", item=name, price=pk.get("price", 0), terms=bool(pk.get("terms")))
 
         # Every present visible door also proves a fair link + visible frame icon (boss/treasure/shop) to that neighbor.
         gx, gy = self.current_room
@@ -752,10 +808,18 @@ class Hippocampus:
                 continue
             cur.links[d_name] = True
             dx, dy = DOOR_STEP[d_name]
-            nb = self._ensure_room((gx + dx, gy + dy))
+            nb_coord = (gx + dx, gy + dy)
+            nb_new = nb_coord not in self.rooms
+            nb = self._ensure_room(nb_coord)
+            nb_prev_icon = nb.icon
             nb.links[OPPOSITE_DIR[d_name]] = True
             if d_info["kind"] in SPECIAL_DOOR_ICONS and cur.icon != d_info["kind"] and not nb.icon:
                 nb.icon = d_info["kind"]
+            if nb_new:
+                tag = f" [{nb.icon}]" if nb.icon else ""
+                self._emit_memory("room_discovered", f"Linked {d_name} → ({nb_coord[0]}, {nb_coord[1]}){tag}", coord=[nb_coord[0], nb_coord[1]], dir=d_name, icon=nb.icon or None)
+            elif nb.icon and nb.icon != nb_prev_icon:
+                self._emit_memory("room_tagged", f"Door {d_name} leads to {nb.icon} ({nb_coord[0]}, {nb_coord[1]})", coord=[nb_coord[0], nb_coord[1]], icon=nb.icon)
 
     def _has_live_bomb(self, obs: Mapping[str, np.ndarray]) -> bool:
         """Return True iff a ticking Force Push bomb is visibly on screen in `obs['shots']`."""
@@ -879,20 +943,29 @@ class Hippocampus:
             self.depth = depth
             self.current_room = (0, 0)
             self.rooms.clear()
+            self._mem_seen_cracks.clear()
+            self._mem_opened_secrets.clear()
+            self._mem_seen_pedestals.clear()
+            self._mem_seen_items.clear()
             self._recent_rooms.clear()
             self._recent_rooms.append(self.current_room)
             self._last_entry_door = None
             room_entered = True
+            self._emit_memory("floor_reset", f"Initialized Floor {depth} map at (0, 0)", depth=depth)
         elif floor_changed:
             self.depth = depth
             self.current_room = (0, 0)
             self.rooms.clear()
+            self._mem_seen_cracks.clear()
+            self._mem_opened_secrets.clear()
+            self._mem_seen_pedestals.clear()
             self._damage_in_room = 0.0
             self._stalled_in_room.clear()
             self._recent_rooms.clear()
             self._recent_rooms.append(self.current_room)
             self._last_entry_door = None
             room_entered = True
+            self._emit_memory("floor_reset", f"Descended to Floor {depth} — reset floor map", depth=depth)
         else:
             self.decision_idx += 1
             step, teleported = self._detect_room_step(px, py, fresh)
@@ -918,6 +991,7 @@ class Hippocampus:
                     reloc = self._relocalize_from_minimap(mm, doors)
                     if reloc is not None:
                         cand_room = reloc
+                        self._emit_memory("room_relocalized", f"Relocalized via minimap → ({reloc[0]}, {reloc[1]})", cause="desync", coord=[reloc[0], reloc[1]])
                 self.current_room = cand_room
                 self._damage_in_room = 0.0
                 self._stalled_in_room.clear()
@@ -931,6 +1005,7 @@ class Hippocampus:
                 reloc = self._relocalize_from_minimap(mm, doors)
                 if reloc is not None:
                     self.current_room = reloc
+                    self._emit_memory("room_relocalized", f"Warp Pipe relocalized → ({reloc[0]}, {reloc[1]})", cause="pipe", coord=[reloc[0], reloc[1]])
                 self._damage_in_room = 0.0
                 self._stalled_in_room.clear()
                 self._last_entry_door = None
@@ -945,6 +1020,7 @@ class Hippocampus:
                         oscillating = True
                         if self._last_entry_door:
                             self._stalled_in_room.append(f"exit:{self._last_entry_door}")
+                            self._emit_memory("stall_recorded", f"Doorway oscillation guard: exit:{self._last_entry_door}", label=f"exit:{self._last_entry_door}")
 
         # Track visible damage deltas
         if hearts_vis and self._prev_eff_hp is not None and not episode_start and eff_hp < self._prev_eff_hp:
@@ -963,6 +1039,11 @@ class Hippocampus:
                     slug = _vocab_lookup(passives, int(obs["items"][i]))
                     if slug:
                         held_items.append(_item_card(slug, self.item_catalog))
+            if len(held_items) > len(self._mem_seen_items):
+                for card in held_items[len(self._mem_seen_items):]:
+                    self._mem_seen_items.append(card.get("id", card.get("name", "")))
+                    if not episode_start:
+                        self._emit_memory("item_acquired", f"Acquired item: {card.get('name', card.get('id', '?'))}", item=card.get("name", ""))
 
         active_slug = _vocab_lookup(self.vocab["active_items"], int(round(float(pl[P_ACTIVE_ITEM])))) if active_vis else ""
         active_max = float(pl[P_ACTIVE_MAX]) if active_vis else 0.0
@@ -1058,6 +1139,7 @@ class Hippocampus:
                     lbl = self.active_intent.label or self.active_intent.target_kind
                     if lbl:
                         self._stalled_in_room.append(lbl)
+                        self._emit_memory("stall_recorded", f"Stall detected on '{lbl}'", label=lbl)
 
         # Close previous decision record if waking up
         if trigger is not None and not episode_start:
@@ -1088,7 +1170,10 @@ class Hippocampus:
         if notes is not None:
             cleaned = str(notes).strip()
             if cleaned:
-                self.notes = cleaned[: self.max_notes_chars]
+                clipped = cleaned[: self.max_notes_chars]
+                if clipped != self.notes:
+                    self._emit_memory("notes_written", f"Updated scratchpad notes", notes=clipped)
+                self.notes = clipped
 
         self.recent_history.append(
             DecisionRecord(

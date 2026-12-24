@@ -86,10 +86,25 @@ test('viewer server: page, listing, transcripts, and nothing outside its allowli
     const item = info.transcripts[0];
     assert.deepEqual([item.id, item.name, item.seed, item.kind, item.reason, item.frames], [0, 'b_episode.json', 'VIEW-2', 'test_room', t.result.reason, t.endFrame]);
     assert.deepEqual(JSON.parse((await get('/api/transcripts/0')).text), t);
+    assert.equal(item.hasTelemetry, false);
+    assert.match(page.text, /id="trace-pane"/);
+    assert.match(page.text, /id="arch-box"/);
 
-    // a recording added while the server runs shows up
-    fs.writeFileSync(path.join(dir, 'c_later.json'), JSON.stringify(t));
-    assert.equal(JSON.parse((await get('/api/info')).text).transcripts.length, 2);
+    // a recording added while the server runs shows up (including optional telemetry metadata)
+    const tWithTel = Object.assign({}, t, {
+      telemetry: {
+        version: 1,
+        architecture: 'two_layer',
+        cortex: 'AlgorithmicCortex',
+        cerebellum: 'test',
+        events: [{ source: 'cortex', kind: 'decision', frame: t.startFrame, trigger: 'episode_start', intent: { mode: 'COMBAT' } }],
+      },
+    });
+    assert.equal(Recorder.replay(getGame({ profile: t.meta.profile, detMath: t.meta.detMath }).createInstance(), tWithTel).ok, true);
+    fs.writeFileSync(path.join(dir, 'c_later.json'), JSON.stringify(tWithTel));
+    const info2 = JSON.parse((await get('/api/info')).text);
+    assert.equal(info2.transcripts.length, 2);
+    assert.equal(info2.transcripts[1].hasTelemetry, true);
 
     for (const p of ['/api/transcripts/7', '/api/transcripts/0x0', '/api/transcripts/-1', '/game/src/main.js', '/game/index.html',
       '/game/../package.json', '/game/%2e%2e/package.json', '/harness/loader.js', '/harness/../node/loader.js', '/viewer/../node/viewer.js',

@@ -65,6 +65,14 @@ class Policy:
         """Optional per-decision Cortex log collected during evaluation (written to `cortex_decisions.jsonl`)."""
         return None
 
+    def observe_frames(self, state: Any, frames: np.ndarray) -> None:
+        """Optional hook giving the policy exact simulation frame numbers (`info['frames']`) for replay telemetry."""
+        return None
+
+    def episode_telemetry(self, state: Any, env_index: int) -> dict[str, Any] | None:
+        """Optional frame-indexed agent telemetry dict to embed into a saved replay transcript."""
+        return None
+
 
 class NullPolicy(Policy):
     """Does nothing: no movement, no shots, no Force Push, no active item."""

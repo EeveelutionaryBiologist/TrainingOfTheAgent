@@ -911,9 +911,10 @@ class OllamaCortex:
                     "think": bool(call_think),
                     "fallback": False,
                     "error": None,
+                    "raw": res.content[:1200],
                 }
                 if res.thinking:
-                    self.last_call_meta["thinking"] = res.thinking[:400]
+                    self.last_call_meta["thinking"] = res.thinking[:1600]
                 if self.config.history_turns > 0:
                     # Store compact summary + accepted assistant JSON to keep rolling multi-turn context bounded.
                     compact_u = (
@@ -969,6 +970,8 @@ class OllamaCortex:
             "fallback": True,
             "error": last_err or "unknown error",
         }
+        if last_raw:
+            self.last_call_meta["raw"] = last_raw[:1200]
         if self.config.record_trace:
             self.trace.append({
                 "step": snapshot.decision_idx,

@@ -26,7 +26,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from bota_harness import BotaVecEnv, EpisodeResult, Task, load_scenario
+from bota_harness import BotaVecEnv, EpisodeResult, Task, load_scenario, save_transcript
 from bota_harness.scenario import to_dict
 
 from .policy import Policy
@@ -188,9 +188,11 @@ def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int |
     saved: list[str] = []
     t0 = time.perf_counter()
     try:
-        obs, _ = env.reset(seed=0)
+        obs, reset_info = env.reset(seed=0)
         state = policy.initial_state(num_envs)
         state = policy.reset(state, np.ones(num_envs, dtype=bool), [sc["seed"] for sc in env.scenarios])
+        if "frames" in reset_info:
+            policy.observe_frames(state, reset_info["frames"])
         while pending:
             actions, state = policy.act(obs, state)
             obs, _, _, _, info = env.step(actions)
@@ -202,12 +204,23 @@ def evaluate(policy: Policy, suite: Suite, *, num_envs: int = 32, workers: int |
                     pending.discard(res.seed)
                     found[res.seed] = res
                     if res.seed in to_record:
-                        saved.append(str(env.save_transcript(i, Path(recordings_dir) / f"{res.seed}.json")))
+                        tr = env.transcript(i)
+                        tel = policy.episode_telemetry(state, int(i))
+                        if tel is not None:
+                            start_f = int(tr.get("startFrame", 0))
+                            if start_f > 0 and isinstance(tel.get("events"), list):
+                                for ev in tel["events"]:
+                                    if "frame" in ev:
+                                        ev["frame"] = int(ev["frame"]) + start_f
+                            tr["telemetry"] = tel
+                        saved.append(str(save_transcript(tr, Path(recordings_dir) / f"{res.seed}.json")))
                 if progress:
                     progress(len(found), len(suite.seeds))
             reset = info["reset"]
             if reset.any():
                 state = policy.reset(state, reset, [sc["seed"] if sc else None for sc in env.scenarios])
+            if "frames" in info:
+                policy.observe_frames(state, info["frames"])
         run = env.describe()
         policy_metrics = policy.metrics(state)
         policy_decisions = policy.decision_log(state)

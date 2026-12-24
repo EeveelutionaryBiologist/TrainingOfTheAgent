@@ -1099,3 +1099,36 @@ def test_goal4_floor45_obs_v8_warm_start_and_ppo_smoke(tmp_path):
     )
     run_dir = train_ppo(ppo_cfg, mod_y, rew_y)
     assert (run_dir / "checkpoints" / "latest.pt").is_file()
+
+
+def test_replay_observability_telemetry_embedded_in_transcript(tmp_path):
+    """Verify Hippocampus memory events + frame-exact Cortex decisions embed into saved replay transcripts cleanly."""
+    import json
+    from pathlib import Path
+    from bota_agent.evaluate import Suite, evaluate
+
+    torch.manual_seed(0)
+    net = ControlNet(ModelConfig.from_vocab(load_obs_vocab("v8"), goal_dim=INTENT_DIM, use_goal_grid=True, goal_grid_mode="geodesic"))
+    pol = TwoLayerPolicy(net, AlgorithmicCortex, device="cpu", deterministic=True, seed=0)
+    suite = Suite(
+        name="obs_tel_smoke",
+        description="smoke",
+        scenario={"kind": "full_run", "depth": 1, "endOn": ["floor_exit"], "maxPlayFrames": 240},
+        seeds=("EVAL-TEL-0000",),
+        success=("floor_exit",),
+    )
+    run = evaluate(pol, suite, num_envs=1, workers=1, record=1, recordings_dir=tmp_path)
+    assert len(run.recordings) == 1
+    tr = json.loads(Path(run.recordings[0]).read_text(encoding="utf-8"))
+    assert "telemetry" in tr
+    tel = tr["telemetry"]
+    assert tel["version"] == 1 and tel["architecture"] == "two_layer"
+    events = tel["events"]
+    assert len(events) >= 2
+    sources = {e["source"] for e in events}
+    assert "hippocampus" in sources and "cortex" in sources
+    frames = [e["frame"] for e in events]
+    assert frames == sorted(frames)
+    assert frames[0] >= tr["startFrame"] and frames[-1] <= tr["endFrame"]
+    assert any(e["source"] == "hippocampus" and e.get("op") == "floor_reset" for e in events)
+    assert any(e["source"] == "cortex" and e.get("trigger") == "episode_start" for e in events)

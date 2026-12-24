@@ -73,6 +73,7 @@ function summarize(file) {
       name: path.basename(file), path: file, mtime: st.mtimeMs, bytes: st.size,
       seed: t.scenario.seed, kind: t.scenario.kind, reason: r.reason || null,
       frames: t.endFrame, playFrames: r.playFrames, decisions: r.decisions, tampered: !!t.tampered,
+      hasTelemetry: !!(t.telemetry && Array.isArray(t.telemetry.events) && t.telemetry.events.length > 0),
     };
   } catch (e) {
     return null;
@@ -94,12 +95,49 @@ function pageHtml(gameScripts) {
     <select id="pick" aria-label="Recorded episode"><option value="">Choose a recording…</option></select>
     <label class="button" id="open-file">Open file…<input type="file" id="file" accept=".json,application/json" hidden></label>
     <span id="title"></span>
+    <label class="toggle-chip" id="overlay-wrap" hidden title="Draw active Cortex intent target on the game canvas">
+      <input type="checkbox" id="intent-overlay" checked> Intent
+    </label>
+    <button id="toggle-trace" hidden title="Toggle Cortex &amp; Hippocampus trace panel">Trace</button>
     <span id="badge" class="badge" hidden></span>
   </header>
-  <main id="stage">
-    <canvas id="game" width="960" height="640" aria-label="Game replay"></canvas>
-    <div id="drop" class="overlay">Choose a recording above, or drop a transcript file here.</div>
-  </main>
+  <div id="workspace">
+    <main id="stage">
+      <canvas id="game" width="960" height="640" aria-label="Game replay"></canvas>
+      <div id="drop" class="overlay">Choose a recording above, or drop a transcript file here.</div>
+    </main>
+    <aside id="trace-pane" hidden aria-label="Agent cognition and memory trace">
+      <section id="arch-box" aria-label="Agent components">
+        <div class="arch-nodes">
+          <div class="arch-node" id="node-cortex">
+            <div class="arch-led"></div>
+            <div class="arch-name">CORTEX</div>
+            <div class="arch-sub mono" id="sub-cortex">idle</div>
+          </div>
+          <span class="arch-arrow">⇄</span>
+          <div class="arch-node" id="node-hip">
+            <div class="arch-led"></div>
+            <div class="arch-name">HIPPOCAMPUS</div>
+            <div class="arch-sub mono" id="sub-hip">F1 (0,0)</div>
+          </div>
+          <span class="arch-arrow">→</span>
+          <div class="arch-node" id="node-cereb">
+            <div class="arch-led"></div>
+            <div class="arch-name">CEREBELLUM</div>
+            <div class="arch-sub mono" id="sub-cereb">COMBAT</div>
+          </div>
+        </div>
+        <div id="active-intent" class="mono">Waiting for agent…</div>
+      </section>
+      <div id="trace-filters">
+        <button class="pill active" data-filter="all">All</button>
+        <button class="pill" data-filter="cortex">Cortex</button>
+        <button class="pill" data-filter="hippocampus">Memory</button>
+        <span id="trace-count" class="mono">0 / 0</span>
+      </div>
+      <div id="trace-feed" role="log" aria-live="off"></div>
+    </aside>
+  </div>
   <section id="controls" aria-label="Playback controls">
     <div class="row">
       <button id="restart" title="Back to the start (Home)">⏮︎</button>

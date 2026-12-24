@@ -258,7 +258,7 @@ class BotaVecEnv(VectorEnv):
         scenarios = np.full(n, None, dtype=object)
         for i in np.flatnonzero(mask):
             scenarios[i] = self._scenarios[i]
-        info: dict[str, Any] = {"scenario": scenarios, "_scenario": mask.copy()}
+        info: dict[str, Any] = {"scenario": scenarios, "_scenario": mask.copy(), "frames": self._records["frames"].copy()}
         if self.probe_names:
             info["probe"] = self._records["probe"].copy()
         if self._step_faults:
